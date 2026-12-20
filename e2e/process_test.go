@@ -32,6 +32,10 @@ func TestE2E(t *testing.T) {
 		upstream := newFakeCopilot(t)
 		testAPI(t, startProxy(t, bin, upstream), upstream)
 	})
+	t.Run("VideoSession", func(t *testing.T) {
+		upstream := newLimitedFakeCopilot(t, 8<<10)
+		testVideoSession(t, startProxy(t, bin, upstream), upstream)
+	})
 	if os.Getenv("GHC_E2E_EDGE") == "1" {
 		t.Run("Edge", func(t *testing.T) {
 			upstream := newFakeCopilot(t)
@@ -207,6 +211,11 @@ type reply struct {
 
 func (p *proxy) request(t *testing.T, method, path, body string, key bool, host string, want int) reply {
 	t.Helper()
+	return p.threadRequest(t, method, path, body, key, host, want, "")
+}
+
+func (p *proxy) threadRequest(t *testing.T, method, path, body string, key bool, host string, want int, thread string) reply {
+	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), method, p.base+path, strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -215,6 +224,9 @@ func (p *proxy) request(t *testing.T, method, path, body string, key bool, host 
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Host = host
+	if thread != "" {
+		req.Header.Set("Thread-Id", thread)
+	}
 	if key {
 		req.Header.Set("Authorization", "Bearer "+p.key)
 		req.Header.Set("x-api-key", p.key)

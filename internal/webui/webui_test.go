@@ -31,6 +31,8 @@ func TestEmbeddedDashboard(t *testing.T) {
 		"/api/requests/recent?limit=30", "setTimeout(poll", "r.started_at", "r.duration_ms", "r.input_tokens", "r.output_tokens", "r.cached_tokens",
 		"/api/client-configs/export", "/api/client-configs/download/", "codex-catalog", "codex-config", "claude-settings", "file?.content", "navigator.clipboard.writeText",
 		"/api/upstream-proxy", "'PUT'", "proxyOn", "environment_proxy",
+		"/api/media-optimization", "target_mib", "preview_edge", "jpeg_quality",
+		"r.initial_upstream_status", "r.upstream_status", "r.preflight", "r.size_rejected", "r.cached_rejection",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("missing dashboard feature %q", want)
@@ -55,9 +57,17 @@ func TestDashboardBrowser(t *testing.T) {
 		io.WriteString(w, page)
 	}))
 	defer srv.Close()
+	for _, size := range []string{"1280,860", "390,860"} {
+		t.Run(size, func(t *testing.T) {
+			checkDashboard(t, browser, size, srv.URL)
+		})
+	}
+}
+
+func checkDashboard(t *testing.T, browser, size, url string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, browser, "--headless", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--user-data-dir="+t.TempDir(), "--virtual-time-budget=16000", "--dump-dom", srv.URL)
+	cmd := exec.CommandContext(ctx, browser, "--headless", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--user-data-dir="+t.TempDir(), "--virtual-time-budget=16000", "--window-size="+size, "--dump-dom", url)
 	out, err := cmd.Output()
 	if err != nil {
 		if exit, ok := err.(*exec.ExitError); ok {

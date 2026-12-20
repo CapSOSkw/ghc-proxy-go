@@ -55,7 +55,8 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 		return nil, err
 	}
 	rl := reqlog.New(cfg.RecentRequests)
-	d := core.Deps{Config: cfg, Logger: log, Tokens: am, Upstream: up, Catalog: cat, APIKeys: guard}
+	media := config.NewMediaStore(cfg)
+	d := core.Deps{Media: media, Config: cfg, Logger: log, Tokens: am, Upstream: up, Catalog: cat, APIKeys: guard}
 
 	mux := http.NewServeMux()
 	restart := make(chan func() error, 1)
@@ -64,7 +65,7 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 	openai.Register(mux, d)
 	anthropic.Register(mux, d)
 	codex.Register(mux, d)
-	management{auth: am, catalog: cat, lastRejection: up.LastRejection, requests: rl, cfg: cfg, proxy: px, closeIdle: hc.CloseIdleConnections}.register(mux)
+	management{media: media, auth: am, catalog: cat, lastRejection: up.LastRejection, requests: rl, cfg: cfg, proxy: px, closeIdle: hc.CloseIdleConnections}.register(mux)
 	mux.Handle("GET /{$}", webui.Handler())
 
 	am.OnSignedIn(func() {

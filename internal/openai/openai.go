@@ -22,27 +22,35 @@ const (
 // Register adds POST /v1/chat/completions, /chat/completions,
 // /v1/responses and /responses.
 func Register(mux *http.ServeMux, d core.Deps) {
+	memory := &mediaMemory{}
 	for route, path := range map[string]string{
 		"/v1/chat/completions": chatPath, chatPath: chatPath,
 		"/responses": responsesPath, responsesPath: responsesPath,
 	} {
 		mux.HandleFunc("POST "+route, func(w http.ResponseWriter, r *http.Request) {
-			serve(w, r, d, path)
+			serve(w, r, d, path, memory)
 		})
 	}
 }
 
-func serve(w http.ResponseWriter, r *http.Request, d core.Deps, path string) {
+func serve(w http.ResponseWriter, r *http.Request, d core.Deps, path string, memory *mediaMemory) {
 	meta := core.MetaFrom(r.Context())
 	reject := func(status int, code, message string) {
 		meta.SetError(code)
 		httpx.OpenAIError(w, status, "invalid_request_error", code, message)
 	}
 	responses := path == responsesPath
+	if responses {
+		r = r.WithContext(withCodexClient(r.Context(), r))
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, d.Config.MaxBodyBytes))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
+			if responses && writeLocalSizeError(r.Context(), w) {
+				meta.SetError("request_too_large")
+				return
+			}
 			reject(413, "request_too_large", "Request body too large")
 		} else {
 			reject(400, "invalid_request_body", "Cannot read request body")
@@ -95,9 +103,21 @@ func serve(w http.ResponseWriter, r *http.Request, d core.Deps, path string) {
 	defer cancel()
 	release := func() {}
 	if responses {
-		meta.SetBodySizes(len(req.Body), 0, 0)
-		ctx, release = watchLogin(ctx, d.Tokens)
+		var login context.Context
+		ctx, release, login = watchLogin(ctx, d.Tokens)
 		defer release()
+		turn, prepared := memory.begin(ctx, login, r, d, obj, req)
+		defer func() { meta.SetMedia(turn.info) }()
+		if turn.info.CachedRejection {
+			meta.SetError("request_too_large")
+			const message = "This request was recently rejected as too large." + sizeAdvice
+			if !writeCodexSizeError(ctx, w, nil, message) {
+				reject(413, "request_too_large", message)
+			}
+			return
+		}
+		ctx = context.WithValue(ctx, mediaTurnKey{}, turn)
+		req = prepared
 	}
 	if stream {
 		serveStream(ctx, cancel, w, d, req, release)
@@ -116,7 +136,15 @@ func serve(w http.ResponseWriter, r *http.Request, d core.Deps, path string) {
 	}
 	meta.SetUpstreamStatus(resp.StatusCode)
 	if resp.StatusCode/100 != 2 {
-		meta.SetError("upstream_http_error")
+		if responses && resp.StatusCode == http.StatusRequestEntityTooLarge {
+			sizeFailed(ctx)
+			meta.SetError("request_too_large")
+			if writeSizeError(ctx, w, nil) {
+				return
+			}
+		} else {
+			meta.SetError("upstream_http_error")
+		}
 		httpx.CopyUpstreamError(w, resp)
 		return
 	}
@@ -128,11 +156,18 @@ func serve(w http.ResponseWriter, r *http.Request, d core.Deps, path string) {
 		sendError(w, meta, err)
 		return
 	}
-	var result struct{ Usage map[string]any }
+	var result struct {
+		Usage  map[string]any
+		Status string
+		Error  any
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	if dec.Decode(&result) == nil {
 		recordUsage(meta, result.Usage)
+		if result.Error == nil && (result.Status == "" || result.Status == "completed") {
+			sizeAccepted(ctx)
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)

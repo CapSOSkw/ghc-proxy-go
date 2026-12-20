@@ -31,11 +31,19 @@ Sign back in from the dashboard, then retry the failed turn in the **same Codex 
 
 The proxy treats an upstream login failure separately from an invalid local API key. An explicit pre-output expiry event can refresh the Copilot session. When the provider specifically rejects encrypted history, the proxy retries once without the stale reasoning items and optional encrypted fields on tool calls and results. This changes only the outgoing request. It keeps visible messages, tool calls, results and their IDs, and never edits Codex session files. Once output has started, the proxy does not replay the turn.
 
-### Continue after a large image or audio history triggers HTTP 413
+### Continue a large image or audio conversation
 
-Retry the failed turn in the same Codex conversation. The proxy first sends the full Responses request. If the provider rejects its size with HTTP 413 or a structured size error before any output, the proxy can retry once on the same connection to the client. It replaces the oldest eligible inline images and audio clips with text markers in the outgoing copy. It keeps the latest user message, text, tool calls, call IDs and pending tool results. The original conversation stays on the client.
+After upgrading, retry the failed turn in the same Codex conversation. **Media optimization** is enabled by default for Responses. It only changes the outgoing copy, never the files in your project or saved thread.
 
-The retry aims for the smaller of 28 MiB and 87.5% of the rejected body. Actual provider limits vary. **Recent requests** shows the size change and how many attachments were omitted. The model cannot inspect the omitted media on that turn. Reattach a smaller copy if needed. If the current message or text alone is too large, reduce it before retrying. The local `max_body_bytes` limit still applies before forwarding.
+- The proxy ordinarily sends the original request. If the provider returns HTTP 413 or an explicit size error before model output, the proxy can retry once with a smaller body. A tool call or visible output ends the replay opportunity.
+- It processes historical tool media first. Duplicate attachments are marked, eligible static PNG and JPEG previews can be re-encoded, and older consumed tool media can be omitted. Current inputs and pending tool results are kept. Historical user images can be resized as a last resort. Unique user audio is never dropped. Text, tool IDs and call/result pairs stay intact.
+- Media that is omitted is marked in the outgoing history. The model cannot inspect those bytes. Reattach the relevant original if a later task needs fine detail or the audio itself. If the current inputs alone exceed the upstream limit, reduce them and retry.
+- After a successful size recovery, the proxy remembers the rejected and accepted sizes for 30 minutes. It can optimize comparable follow-ups before upload, scoped to the same login, upstream, model, settings and Thread-Id. Without that header, there is no cross-turn size prediction. An exact repeat of a final size failure can be stopped locally for 60 seconds. This in-memory cache is bounded to 128 entries and retains no media, raw thread IDs or prompts.
+- **Recent requests** shows client and upstream status separately, original and reduced sizes, preflight, compression, deduplication, omissions and failed recovery. The diagnostics count encoded media bytes. User media is part of the audio and image total.
+
+In the dashboard, adjust the recovery target (1–128 MiB, default 28), preview longest edge (320–2048 px, default 1280, or 0 to skip re-encoding) and JPEG quality (40–95, default 82). Save to apply to new requests. Turning optimization off prevents media rewriting while keeping error reporting. The target is a recovery goal, not a known provider limit. A first retry aims for the smaller of that target and 87.5% of the rejected size. The separate local `max_body_bytes` limit still applies before forwarding.
+
+Large media uploads can wait up to five seconds before the first keepalive. Codex clients can retry an unchanged HTTP 413 or an unrecognized stream error several times. When recovery is exhausted before output, the proxy reports a non-retryable HTTP 400 to recognized Codex clients, or a terminal `response.failed` with `invalid_prompt` if HTTP 200 has already been sent. The message identifies the size problem. For other clients the proxy forwards HTTP 413 when headers are still uncommitted.
 
 ### Update from the dashboard
 
@@ -89,7 +97,13 @@ Configuration directory precedence is `--config-dir`, then `GHC_PROXY_GO_CONFIG_
   "port": 8313,
   "account_type": "individual",
   "require_api_key": true,
-  "recent_requests": 30
+  "recent_requests": 30,
+  "media_optimization": {
+    "enabled": true,
+    "target_mib": 28,
+    "preview_edge": 1280,
+    "jpeg_quality": 82
+  }
 }
 ```
 

@@ -9,6 +9,18 @@
   const targets = ['codex-catalog','codex-config','claude-settings'];
   let exports = 0, refreshes = 0, reads = 0, copied, token, proxyPuts = [];
   const proxy = {enabled:false, url:'', environment_proxy:''};
+  const media = {enabled:true, target_mib:28, preview_edge:1280, jpeg_quality:82};
+  const mediaPuts = [];
+  const diagnostics = [
+    {request_bytes:34603008, retry_bytes:28311552, omitted_media:4, initial_upstream_status:413, size_rejected:true, size_recovered:true},
+    {upstream_status:413, size_rejected:true, error:'request_too_large'},
+    {request_bytes:34603008, retry_bytes:20971520, preflight:true, compressed_media:2, deduplicated_media:3,
+      image_bytes:25165824, audio_bytes:4096, user_media_bytes:8388608},
+    {size_rejected:true, error:'request_too_large'},
+    {cached_rejection:true, status:413, upstream_status:0, error:'request_too_large'},
+    {size_rejected:true, error:literal},
+    {size_rejected:true, size_recovered:true, compressed_media:1, request_bytes:3072, retry_bytes:2048}
+  ];
   Object.defineProperty(navigator, 'clipboard', {value:{writeText: s => {copied=s;}}});
   window.fetch = async (path, options) => {
     const respond = data => ({ok:true,json:async () => data});
@@ -19,11 +31,12 @@
         reads++;
         return respond(Array.from({length:30}, (_, i) => ({
           started_at:'2026-01-01', path:'/responses', model:'alias-'+(35-i), upstream_model:literal,
-          request_bytes:34603008, retry_bytes:i ? 0 : 28311552, omitted_media:i ? 0 : 4,
-          upstream_status:i ? 413 : 200, status:200, duration_ms:42, stream:true, input_tokens:15, output_tokens:16, cached_tokens:17
+          request_bytes:1024, upstream_status:200, status:200, duration_ms:42, stream:true,
+          input_tokens:15, output_tokens:16, cached_tokens:17, ...diagnostics[i]
         })));
       }
       if (path === '/api/upstream-proxy') return respond({...proxy});
+      if (path === '/api/media-optimization') return respond({...media});
       if (path === '/api/client-configs/export') {
         exports++;
         return respond({
@@ -32,6 +45,13 @@
           claude_settings:{content:'claude-settings'+literal}
         });
       }
+    }
+    if (options.method === 'PUT' && path === '/api/media-optimization') {
+      const input = JSON.parse(options.body);
+      mediaPuts.push(input);
+      if (mediaPuts.length === 1) return {ok:false,json:async () => ({error:'Could not save config.json.'})};
+      Object.assign(media, input);
+      return respond({...media});
     }
     if (options.method === 'PUT' && path === '/api/upstream-proxy') {
       const input = JSON.parse(options.body);
@@ -84,8 +104,19 @@
       check(has('state','Signed out') && has('errors',literal) && has('identity','2030'), 'status');
       check(has('rejection','rate_limited') && has('rejection','Recovered'), 'rejection');
       check(has('recent','42 ms') && has('recent',literal) && has('recent','16'), 'recent');
-      check(has('recent','33.00 MiB → 27.00 MiB') && has('recent','4 older media omitted') && has('recent','Upstream 413'), 'media recovery');
       const rows = get('recent').rows;
+      const diag = i => rows[i].cells[9].textContent;
+      check(rows[0].cells[3].textContent === '200' && rows[0].cells[8].textContent === '413 → 200' &&
+        diag(0).includes('33.00 MiB → 27.00 MiB') && diag(0).includes('Retry · 4 older media omitted'), 'media recovery');
+      check(rows[1].cells[8].textContent === '413' && diag(1).includes('Request too large'), 'upstream 413');
+      check(diag(2).includes('Preflight · 3 duplicates removed · 2 compressed') &&
+        diag(2).includes('Images 24.00 MiB · Audio 4 KiB · User media 8.00 MiB'), 'preflight');
+      check(rows[3].cells[8].textContent === '200' && diag(3).includes('Request too large'), 'streamed size error');
+      check(rows[4].cells[8].textContent === 'Not sent' && diag(4).includes('Upload skipped'), 'cached rejection');
+      check(diag(5).includes(literal) && !diag(5).includes('Recovered') && diag(6).includes('Recovered after size rejection'), 'streamed recovery');
+      check(diag(7) === '1 KiB', 'ordinary request');
+      check(document.documentElement.scrollWidth <= innerWidth && get('requests').scrollWidth <= get('requests').parentElement.clientWidth + 1,
+        'dashboard overflow at ' + innerWidth);
       check(rows.length === 30 && rows[0].textContent.includes('alias-35') &&
         rows[29].textContent.includes('alias-6'), 'recent request count and order');
       await click('update');
@@ -130,13 +161,35 @@
       get('proxyOn').click();
       await wait();
       check(!get('proxyOn').checked && has('route','connect directly') && get('proxyUrl').value === 'http://127.0.0.1:10808', 'proxy off keeps URL');
+      check(!get('mediaFields').disabled && get('mediaOn').checked && get('targetMiB').value === '28' &&
+        get('previewEdge').value === '1280' && get('jpegQuality').value === '82', 'media settings');
+      Object.assign(media, {target_mib:24});
       Object.assign(proxy, {enabled:true, url:'socks5://127.0.0.1:1080'});
       await wait(3100);
       check(get('proxyOn').checked && get('proxyUrl').value === 'socks5://127.0.0.1:1080' && has('route','socks5://'), 'proxy change from another tab');
+      check(get('targetMiB').value === '24', 'media change from another tab');
+      const enter = (id, value) => {
+        get(id).value = value;
+        get(id).dispatchEvent(new Event('input', {bubbles:true}));
+      };
+      enter('previewEdge', 319);
+      check(!get('mediaForm').checkValidity(), 'invalid preview edge');
+      enter('previewEdge', 0);
+      enter('targetMiB', 20);
+      enter('jpegQuality', 70);
+      get('mediaOn').click();
+      check(get('mediaForm').checkValidity() && has('mediaStatus','Unsaved'), 'media edit');
+      await click('saveMedia');
+      check(has('mediaError','Could not save') && !get('mediaFields').disabled, 'media save failed');
       get('proxyUrl').value = 'http://typing';
       Object.assign(proxy, {enabled:false});
       await wait(3100);
       check(!get('proxyOn').checked && get('proxyUrl').value === 'http://typing', 'poll keeps unsaved URL');
+      check(!get('mediaOn').checked && get('targetMiB').value === '20' && get('previewEdge').value === '0' &&
+        has('mediaError','Could not save'), 'poll keeps unsaved media values');
+      await click('saveMedia');
+      check(mediaPuts.length === 2 && !media.enabled && media.target_mib === 20 && media.preview_edge === 0 &&
+        media.jpeg_quality === 70 && has('mediaStatus','Saved') && !get('mediaError').textContent, 'media save');
       document.title = 'PASS';
     } catch (error) { document.title = 'FAIL ' + error.message; }
   });

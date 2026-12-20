@@ -62,18 +62,18 @@ func TestRecoverOversizedTurn(t *testing.T) {
 					t.Fatal("invalid replay")
 				}
 				retrySize = len(s)
-				for _, key := range []string{"original", "first question", "tool result", "first answer", "continue", "Earlier image omitted", "Earlier audio omitted", strings.Repeat("C", 2048)} {
+				for _, key := range []string{"original", "first question", "tool result", "first answer", "continue", strings.Repeat("A", 256), "Earlier audio omitted", strings.Repeat("C", 2048)} {
 					if !strings.Contains(s, key) {
 						t.Fatal("missing", key)
 					}
 				}
-				if strings.Contains(s, "AAAAAAAA") || strings.Contains(s, "BBBBBBBB") || strings.Count(s, `"call_id":"pair"`) != 2 {
+				if strings.Contains(s, "BBBBBBBB") || strings.Count(s, `"call_id":"pair"`) != 2 {
 					t.Fatal("media/tool mismatch")
 				}
 				return reply(200, success), nil
 			})
 			w, m := run(cfg, up, responsesPath, input)
-			if calls != 2 || w.Code != 200 || w.Body.String() != prefix+success || m.UpstreamStatus != 200 || m.Error != "" || m.OutputTokens != 9 || m.OmittedMedia != 2 || m.RequestBytes != len(input) || m.RetryBytes != retrySize {
+			if calls != 2 || w.Code != 200 || w.Body.String() != prefix+success || m.UpstreamStatus != 200 || m.Error != "" || m.OutputTokens != 9 || m.OmittedMedia != 1 || m.RequestBytes != len(input) || m.RetryBytes != retrySize {
 				t.Fatalf("calls=%d response=%s meta=%+v", calls, w.Body, m)
 			}
 		})
@@ -121,8 +121,8 @@ func TestMediaOrderAndProtectedParts(t *testing.T) {
 	for _, old := range []string{img("A"), `{"role":"user","content":[` + img("A") + `]}`, `{"role":"user","content":[{"type":"input_file","file_data":"data:audio/wav;base64,` + strings.Repeat("A", 1024) + `"}]}`} {
 		body := `{"model":"both","input":[` + old + `,{"role":"user","content":[` + img("B") + `,{"type":"input_image","image_url":"https://example.org/file"},{"type":"input_text","text":"data:image/png;base64,keep"}]},{"role":"assistant","content":"previous"},{"role":"user","content":[` + img("C") + `]},{"type":"function_call","name":"lookup","call_id":"id"},{"type":"function_call_output","call_id":"id","output":[` + img("D") + `]}]}`
 		req := core.UpstreamRequest{Body: []byte(body), Header: http.Header{}}
-		out, ok := reduceMedia(t.Context(), req)
-		if !ok || string(req.Body) != body || strings.Contains(string(out.Body), "AAAAAAAA") {
+		out, _, ok := optimizeMedia(t.Context(), req, len(body)*7/8, 0, 75)
+		if ok || string(req.Body) != body || !strings.Contains(string(out.Body), "AAAAAAAA") {
 			t.Fatal("wrong item removed")
 		}
 		for _, want := range []string{"BBBBBBBB", "CCCCCCCC", "DDDDDDDD", "https://example.org/file", "data:image/png;base64,keep"} {
@@ -135,7 +135,7 @@ func TestMediaOrderAndProtectedParts(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		if _, ok := reduceMedia(ctx, req); ok {
+		if _, _, ok := optimizeMedia(ctx, req, 0, 0, 75); ok {
 			t.Fatal("retried after cancellation")
 		}
 	}
@@ -143,7 +143,7 @@ func TestMediaOrderAndProtectedParts(t *testing.T) {
 
 func TestEarlierToolMediaWithinRunningTurn(t *testing.T) {
 	input := `{"model":"both","input":[{"role":"user","content":"run"},{"type":"function_call","call_id":"one"},{"type":"function_call_output","call_id":"one","output":[{"type":"input_image","image_url":"data:image/png;base64,` + strings.Repeat("A", 2048) + `"}]},{"type":"custom_tool_call","call_id":"two"},{"type":"custom_tool_call_output","call_id":"two","output":"keep"}]}`
-	out, ok := reduceMedia(t.Context(), core.UpstreamRequest{Body: []byte(input)})
+	out, _, ok := optimizeMedia(t.Context(), core.UpstreamRequest{Body: []byte(input)}, len(input)*7/8, 0, 75)
 	if !ok || strings.Contains(string(out.Body), "AAAAAAAA") || !strings.Contains(string(out.Body), "keep") || out.Header.Get("Copilot-Vision-Request") != "" {
 		t.Fatal("expected only earlier tool media to change")
 	}

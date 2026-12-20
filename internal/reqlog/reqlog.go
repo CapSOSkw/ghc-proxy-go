@@ -55,10 +55,10 @@ func (m *meta) SetUpstreamStatus(status int) {
 	defer m.mu.Unlock()
 	m.record.UpstreamStatus = status
 }
-func (m *meta) SetBodySizes(before, after, omitted int) {
+func (m *meta) SetMedia(info core.MediaInfo) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.record.SetBodySizes(before, after, omitted)
+	m.record.SetMedia(info)
 }
 
 func (m *meta) SetUsage(input, output, cached int) {

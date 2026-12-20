@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -95,6 +96,8 @@ type Config struct {
 
 	// MaxBodyBytes limits inbound model request bodies.
 	MaxBodyBytes int64 `json:"max_body_bytes"`
+	// MediaOptimization controls automatic media reduction for Responses.
+	MediaOptimization MediaSettings `json:"media_optimization"`
 	// RecentRequests is the size of the in-memory recent request list.
 	RecentRequests int `json:"recent_requests"`
 }
@@ -160,6 +163,7 @@ func Default() *Config {
 		SSEKeepaliveInterval:    Duration(30 * time.Second),
 		ResponsesPreHeaderGrace: Duration(500 * time.Millisecond),
 		MaxBodyBytes:            256 << 20,
+		MediaOptimization:       MediaSettings{Enabled: true, TargetMiB: 28, PreviewEdge: 1280, JPEGQuality: 82},
 		RecentRequests:          MaxRecentRequests,
 	}
 }
@@ -252,6 +256,9 @@ func (c *Config) Validate() error {
 	if c.MaxBodyBytes <= 0 {
 		return errors.New("max_body_bytes must be positive")
 	}
+	if err := c.MediaOptimization.Validate(); err != nil {
+		return err
+	}
 	if c.RecentRequests <= 0 || c.RecentRequests > MaxRecentRequests {
 		c.RecentRequests = MaxRecentRequests
 	}
@@ -308,6 +315,19 @@ func ParseProxyURL(raw string) (*url.URL, error) {
 // keeps the other keys. The file is owner-only because the URL may contain
 // proxy credentials.
 func SaveUpstreamProxy(dir string, enabled bool, proxyURL string) error {
+	return updateConfig(dir, func(doc map[string]json.RawMessage) error {
+		doc["upstream_proxy"], _ = json.Marshal(proxyURL)
+		doc["upstream_proxy_enabled"], _ = json.Marshal(enabled)
+		return nil
+	})
+}
+
+// Serialize the full read-modify-write cycle across dashboard settings.
+var configMu sync.Mutex
+
+func updateConfig(dir string, edit func(map[string]json.RawMessage) error) error {
+	configMu.Lock()
+	defer configMu.Unlock()
 	path := filepath.Join(dir, ConfigFileName)
 	var doc map[string]json.RawMessage
 	b, err := os.ReadFile(path)
@@ -323,8 +343,9 @@ func SaveUpstreamProxy(dir string, enabled bool, proxyURL string) error {
 	if doc == nil {
 		doc = map[string]json.RawMessage{}
 	}
-	doc["upstream_proxy"], _ = json.Marshal(proxyURL)
-	doc["upstream_proxy_enabled"], _ = json.Marshal(enabled)
+	if err := edit(doc); err != nil {
+		return err
+	}
 	out, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err

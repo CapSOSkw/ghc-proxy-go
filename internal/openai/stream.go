@@ -42,13 +42,23 @@ func keepalive(ctx context.Context, cancel context.CancelFunc, w *sse.Writer, fi
 	return func() { timer.Reset(interval) }, func() { close(quit); <-done }
 }
 
+func firstKeepalive(grace, interval time.Duration, largeMedia bool) time.Duration {
+	// Give large uploads the full grace window to return an HTTP
+	// rejection. Respect immediate keepalives and shorter intervals.
+	limit := min(5*time.Second, interval)
+	if largeMedia && grace > 0 {
+		return limit
+	}
+	return min(max(grace, 0), limit)
+}
+
 func serveStream(ctx context.Context, cancel context.CancelFunc, w http.ResponseWriter, d core.Deps, req core.UpstreamRequest, release func()) {
 	out := sse.NewWriter(w)
 	interval := d.Config.SSEKeepaliveInterval.D()
 	responses := req.Path == responsesPath
 	var reset, stop func()
 	if responses && interval > 0 {
-		grace := min(max(d.Config.ResponsesPreHeaderGrace.D(), 0), 5*time.Second, interval)
+		grace := firstKeepalive(d.Config.ResponsesPreHeaderGrace.D(), interval, largeMediaRequest(ctx))
 		if grace == 0 {
 			if out.Comment("keepalive") != nil {
 				return
@@ -89,7 +99,11 @@ func serveStream(ctx context.Context, cancel context.CancelFunc, w http.Response
 	if resp.StatusCode/100 != 2 {
 		defer resp.Body.Close()
 		if responses && resp.StatusCode == http.StatusRequestEntityTooLarge {
+			sizeFailed(ctx)
 			meta.SetError("request_too_large")
+			if writeSizeError(ctx, w, out) {
+				return
+			}
 		} else {
 			meta.SetError("upstream_http_error")
 		}
@@ -150,7 +164,7 @@ func loginError(ctx context.Context, w http.ResponseWriter, out *sse.Writer, res
 func streamError(out *sse.Writer, status int, retryAfter string) {
 	code, message := "upstream_error", "Upstream request failed"
 	if status == http.StatusRequestEntityTooLarge {
-		code, message = "request_too_large", "Upstream HTTP 413: request too large. Reduce recent attachments or shorten the input and retry."
+		code, message = "request_too_large", upstreamSizeMessage
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"type": "error", "code": code, "message": message,

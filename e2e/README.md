@@ -20,6 +20,16 @@ credentials without forwarding the local API key. Negative checks reject
 missing keys, foreign Host headers, and Chat requests for Responses-only models
 before those requests reach the fake.
 
+Run `GHC_E2E=1 go test -count=1 -v -run '^TestE2E$/^VideoSession$' ./e2e`
+in a POSIX shell to isolate the video editing scenario. A fresh proxy sends
+streaming Responses requests to a fake with an 8 KiB limit. The first turn
+gets HTTP 413 and succeeds on retry after replacing an older tool audio clip
+with a note. The next turn adds another pair of tool results and reaches the
+fake only once. Sending that same turn with a different `Thread-Id` must
+trigger a fresh 413 and retry. The test compares the full JSON on each
+attempt, including user material and parallel frame and audio outputs.
+The inline payloads are synthetic and exercise transport only.
+
 To include the browser run, install Node.js 20+ and Microsoft Edge. Install only
 the test package; Playwright uses the installed Edge (`msedge`).
 

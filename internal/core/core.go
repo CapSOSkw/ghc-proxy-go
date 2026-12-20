@@ -133,6 +133,7 @@ type APIKeyProvider interface {
 
 // Deps are passed to every route registration function.
 type Deps struct {
+	Media    *config.MediaStore
 	Config   *config.Config
 	Logger   *slog.Logger
 	Tokens   TokenSource

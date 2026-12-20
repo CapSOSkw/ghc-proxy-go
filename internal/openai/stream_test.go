@@ -98,6 +98,46 @@ func TestKeepaliveAcrossHeaders(t *testing.T) {
 	})
 }
 
+func TestLargeMediaGraceWindow(t *testing.T) {
+	body := `{"model":"both","stream":true,"input":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"` +
+		strings.Repeat("A", 640<<10) + `","format":"wav"}}]}]}`
+	for _, tc := range []struct {
+		name                   string
+		grace, interval, delay time.Duration
+		status                 int
+	}{
+		{"before first heartbeat", 500 * time.Millisecond, 30 * time.Second, 4 * time.Second, 413},
+		{"bounded wait", 500 * time.Millisecond, 30 * time.Second, 6 * time.Second, 200},
+		{"short interval", 500 * time.Millisecond, time.Second, 1100 * time.Millisecond, 200},
+		{"immediate", 0, time.Second, 0, 200},
+		{"disabled", time.Second, 0, 10 * time.Second, 413},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := config.Default()
+				cfg.MediaOptimization.TargetMiB = 1
+				cfg.ResponsesPreHeaderGrace = config.Duration(tc.grace)
+				cfg.SSEKeepaliveInterval = config.Duration(tc.interval)
+				up := upstreamFunc(func(context.Context, core.UpstreamRequest) (*http.Response, error) {
+					time.Sleep(tc.delay)
+					return reply(413, "upstream rejection"), nil
+				})
+				w, m := run(cfg, up, responsesPath, body)
+				if w.Code != tc.status || m.UpstreamStatus != 413 || m.Error != "request_too_large" {
+					t.Fatal(w.Code, w.Body, m)
+				}
+				if tc.status == 413 {
+					if w.Body.String() != "upstream rejection" {
+						t.Fatal(w.Body)
+					}
+				} else if !strings.HasPrefix(w.Body.String(), ": keepalive\n\nevent: error\n") || !strings.Contains(w.Body.String(), `"status":413`) {
+					t.Fatal(w.Body)
+				}
+			})
+		})
+	}
+}
+
 func TestGraceWindow(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string

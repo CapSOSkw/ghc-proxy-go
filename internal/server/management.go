@@ -37,6 +37,7 @@ type management struct {
 	requests      *reqlog.Log
 	cfg           *config.Config
 	proxy         *upstream.Proxy
+	media         *config.MediaStore
 	closeIdle     func()
 }
 
@@ -53,6 +54,10 @@ func (m management) register(mux *http.ServeMux) {
 		httpx.WriteJSON(w, 200, m.proxyState())
 	})
 	mux.HandleFunc("PUT /api/upstream-proxy", m.setProxy)
+	mux.HandleFunc("GET /api/media-optimization", func(w http.ResponseWriter, r *http.Request) {
+		httpx.WriteJSON(w, 200, m.media.Current())
+	})
+	mux.HandleFunc("PUT /api/media-optimization", m.setMedia)
 	const login = "POST /api/auth/copilot/github/"
 	mux.HandleFunc(login+"device-login", func(w http.ResponseWriter, r *http.Request) {
 		// Polling continues after the 202 response closes the HTTP request.
@@ -179,4 +184,32 @@ func (m management) setProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	m.closeIdle()
 	httpx.WriteJSON(w, 200, m.proxyState())
+}
+
+func (m management) setMedia(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Enabled     *bool `json:"enabled"`
+		TargetMiB   *int  `json:"target_mib"`
+		PreviewEdge *int  `json:"preview_edge"`
+		JPEGQuality *int  `json:"jpeg_quality"`
+	}
+	body, err := httpx.ReadJSONBody(r, 16<<10)
+	if err != nil || json.Unmarshal(body, &input) != nil || input.Enabled == nil ||
+		input.TargetMiB == nil || input.PreviewEdge == nil || input.JPEGQuality == nil {
+		fail(w, 400, "Expected a JSON object with enabled, target_mib, preview_edge and jpeg_quality.")
+		return
+	}
+	next := config.MediaSettings{
+		Enabled: *input.Enabled, TargetMiB: *input.TargetMiB,
+		PreviewEdge: *input.PreviewEdge, JPEGQuality: *input.JPEGQuality,
+	}
+	if err := next.Validate(); err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	if err := m.media.Update(next); err != nil {
+		fail(w, 500, "Could not save config.json.")
+		return
+	}
+	httpx.WriteJSON(w, 200, next)
 }

@@ -18,10 +18,10 @@ var errLoginChanged = errors.New("GitHub login changed. Retry this turn in the s
 
 // A keepalive can otherwise hold an old Codex turn open long after a fresh
 // login. Stop waiting on the old account, but never resend on a login switch.
-func watchLogin(ctx context.Context, tokens core.TokenSource) (context.Context, func()) {
+func watchLogin(ctx context.Context, tokens core.TokenSource) (context.Context, func(), context.Context) {
 	source, ok := tokens.(interface{ LoginContext() context.Context })
 	if !ok {
-		return ctx, func() {}
+		return ctx, func() {}, context.Background()
 	}
 	login := source.LoginContext()
 	child, cancel := context.WithCancelCause(ctx)
@@ -35,7 +35,7 @@ func watchLogin(ctx context.Context, tokens core.TokenSource) (context.Context, 
 		if !stop() {
 			<-done
 		}
-	})
+	}), login
 }
 
 type recovery int
@@ -119,6 +119,9 @@ func repairHistory(req core.UpstreamRequest) (core.UpstreamRequest, bool) {
 // rejection if there is no safe change to make to the outgoing request.
 func doRequest(ctx context.Context, up core.Upstream, req core.UpstreamRequest) (*http.Response, bool, error) {
 	resp, err := up.Do(ctx, req)
+	if t := currentTurn(ctx); t != nil && err == nil {
+		t.info.InitialUpstreamStatus = resp.StatusCode
+	}
 	if err != nil || req.Path != responsesPath || ctx.Err() != nil {
 		return resp, false, err
 	}
@@ -158,7 +161,7 @@ func doRequest(ctx context.Context, up core.Upstream, req core.UpstreamRequest) 
 	if err != nil {
 		return resp, true, nil
 	}
-	if retry.StatusCode/100 != 2 {
+	if retry.StatusCode/100 != 2 && retry.StatusCode != http.StatusRequestEntityTooLarge {
 		retry.Body.Close()
 		return resp, true, nil
 	}

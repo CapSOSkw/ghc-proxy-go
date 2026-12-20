@@ -38,11 +38,17 @@ type fakeCopilot struct {
 	approved         atomic.Bool
 	modelRefreshes   atomic.Int32
 	pendingExchanges atomic.Int32
+	responsesLimit   int
 }
 
 func newFakeCopilot(t *testing.T) *fakeCopilot {
 	t.Helper()
-	f := &fakeCopilot{calls: make(chan upstreamCall, 128)}
+	return newLimitedFakeCopilot(t, 0)
+}
+
+func newLimitedFakeCopilot(t *testing.T, responsesLimit int) *fakeCopilot {
+	t.Helper()
+	f := &fakeCopilot{calls: make(chan upstreamCall, 128), responsesLimit: responsesLimit}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.Close)
 	return f
@@ -138,6 +144,12 @@ func (f *fakeCopilot) serve(w http.ResponseWriter, r *http.Request) {
 		case r.URL.Path == "/chat/completions" && args.Model == chatModel:
 			fakeChat(w, args.Stream)
 		case r.URL.Path == "/v1/responses" && args.Model == responsesModel:
+			if f.responsesLimit > 0 && len(b) > f.responsesLimit {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				fmt.Fprint(w, `{"error":{"code":"request_too_large"}}`)
+				return
+			}
 			fakeResponses(w, args.Stream)
 		case r.URL.Path == "/v1/messages" && args.Model == messagesModel:
 			fakeMessages(w, args.Stream)

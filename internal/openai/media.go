@@ -1,107 +1,304 @@
 package openai
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	"fmt"
+	"io"
 	"strings"
 
 	"github.com/CapSOSkw/ghc-proxy-go/internal/core"
 	"github.com/CapSOSkw/ghc-proxy-go/internal/httpx"
 )
 
-// This is a recovery target, not an assumed provider limit. Try the full
-// request first. On 413 leave room for more turns, even on smaller gateways.
-const mediaRetryTarget = 28 << 20
+type mediaStats struct {
+	Compressed, Deduplicated, Omitted int
+}
 
-// inlineMedia recognizes typed inline payloads only. Never search text,
-// tool arguments or string-valued tool output for apparent attachments.
-func inlineMedia(part map[string]any) (string, int) {
-	var data string
+// Only typed inline payloads count. Never search text, arguments, URLs or
+// string-valued tool output for apparent attachments.
+func inlineMedia(part map[string]any) (kind, data string) {
+	var allowed string
 	switch part["type"] {
 	case "input_image":
+		allowed = "image"
 		data, _ = part["image_url"].(string)
 	case "input_audio":
-		data, _ = object(part["input_audio"])["data"].(string)
-		return "audio", len(data)
+		if data, _ = object(part["input_audio"])["data"].(string); data != "" {
+			return "audio", data
+		}
+		allowed = "audio"
+		data, _ = part["audio_url"].(string)
 	case "input_file":
 		data, _ = part["file_data"].(string)
 	}
-	for _, kind := range []string{"image", "audio"} {
-		prefix := "data:" + kind + "/"
-		if len(data) > len(prefix) && strings.EqualFold(data[:len(prefix)], prefix) {
-			return kind, len(data)
+	for _, k := range []string{"image", "audio"} {
+		prefix := "data:" + k + "/"
+		if (allowed == "" || allowed == k) && len(data) > len(prefix) && strings.EqualFold(data[:len(prefix)], prefix) {
+			return k, data
 		}
 	}
-	return "", 0
+	return "", ""
 }
 
-// Only rewrite the outgoing copy. Preserve the latest user message and
-// tool results still awaiting consumption, even if that leaves too much
-// data to fit. A later tool call marks a previous result as history.
-func reduceMedia(ctx context.Context, req core.UpstreamRequest) (core.UpstreamRequest, bool) {
-	if ctx.Err() != nil {
-		return req, false
+// A standalone input is treated as user supplied. Treat consecutive user
+// messages as a single input until the model answers or starts using tools.
+// Parallel call outputs after the last model action are all still pending.
+func walkMedia(input []any, visit func(i int, field string, j int, part map[string]any, user, history bool)) {
+	historyEnd, lastAction := -1, -1
+	for i, raw := range input {
+		item := object(raw)
+		if item["role"] == "user" || item["type"] == "input_image" || item["type"] == "input_audio" || item["type"] == "input_file" {
+			historyEnd = lastAction
+		}
+		if item["role"] == "assistant" || item["type"] == "function_call" || item["type"] == "custom_tool_call" {
+			lastAction = i
+		}
+	}
+	for i, raw := range input {
+		item := object(raw)
+		switch {
+		case item["role"] == "user":
+			for j, v := range array(item["content"]) {
+				visit(i, "content", j, object(v), true, i < historyEnd)
+			}
+		case item["type"] == "input_image" || item["type"] == "input_audio" || item["type"] == "input_file":
+			visit(i, "", 0, item, true, i < historyEnd)
+		case item["type"] == "function_call_output" || item["type"] == "custom_tool_call_output":
+			for j, v := range array(item["output"]) {
+				visit(i, "output", j, object(v), false, i < lastAction)
+			}
+		}
+	}
+}
+
+// Count bytes as transmitted (including data URL prefixes). User bytes are a
+// subset of the combined image and audio bytes.
+func mediaBytes(obj map[string]any) (images, audio, user int) {
+	walkMedia(array(obj["input"]), func(_ int, _ string, _ int, part map[string]any, fromUser, _ bool) {
+		kind, data := inlineMedia(part)
+		switch kind {
+		case "image":
+			images += len(data)
+		case "audio":
+			audio += len(data)
+		}
+		if fromUser {
+			user += len(data)
+		}
+	})
+	return
+}
+
+type mediaPart struct {
+	part                               map[string]any
+	kind, data                         string
+	user, history, duplicate, lastCopy bool
+	start, end                         int
+	replacement                        []byte
+	removed                            bool
+}
+
+// Preserve every byte outside the selected parts, including numeric literals
+// and escaped text. Exact spans also avoid serializing a huge body per edit.
+func locateMedia(ctx context.Context, body []byte, byPath map[jsontext.Pointer]*mediaPart) bool {
+	dec := jsontext.NewDecoder(bytes.NewBuffer(body))
+	var starts [6]int
+	found := 0
+	for ctx.Err() == nil {
+		t, err := dec.ReadToken()
+		if err != nil {
+			return err == io.EOF && found == len(byPath)
+		}
+		depth := dec.StackDepth()
+		switch t.Kind() {
+		case '{':
+			if depth == 3 || depth == 5 {
+				starts[depth] = int(dec.InputOffset()) - 1
+			}
+		case '}':
+			if depth == 2 || depth == 4 {
+				if p := byPath[dec.StackPointer()]; p != nil {
+					p.start, p.end = starts[depth+1], int(dec.InputOffset())
+					found++
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Limit the number of concurrent copies of large requests and decoded images.
+var mediaWorkers = make(chan struct{}, 2)
+
+func optimizeMedia(ctx context.Context, req core.UpstreamRequest, target, previewEdge, quality int) (core.UpstreamRequest, mediaStats, bool) {
+	if len(req.Body) <= target || ctx.Err() != nil {
+		return req, mediaStats{}, false
+	}
+	select {
+	case mediaWorkers <- struct{}{}:
+		defer func() { <-mediaWorkers }()
+	case <-ctx.Done():
+		return req, mediaStats{}, false
 	}
 	obj, err := httpx.Decode(req.Body)
-	if err != nil {
-		return req, false
+	if err != nil || ctx.Err() != nil {
+		return req, mediaStats{}, false
 	}
-	input := array(obj["input"])
-	lastUser, lastCall, lastAnswer := -1, -1, -1
-	for i, raw := range input {
-		item := object(raw)
-		if item["role"] == "assistant" {
-			lastAnswer = i
+	var parts []*mediaPart
+	byPath := make(map[jsontext.Pointer]*mediaPart)
+	walkMedia(array(obj["input"]), func(i int, field string, j int, part map[string]any, user, history bool) {
+		kind, data := inlineMedia(part)
+		if data == "" {
+			return
 		}
-		if item["role"] == "user" {
-			lastUser = i
+		p := &mediaPart{part: part, kind: kind, data: data, user: user, history: history}
+		path := fmt.Sprintf("/input/%d", i)
+		if field != "" {
+			path += fmt.Sprintf("/%s/%d", field, j)
 		}
-		if item["type"] == "function_call" || item["type"] == "custom_tool_call" {
-			lastCall = i
+		byPath[jsontext.Pointer(path)] = p
+		parts = append(parts, p)
+	})
+	if len(parts) == 0 || !locateMedia(ctx, req.Body, byPath) {
+		return req, mediaStats{}, false
+	}
+
+	seen := make(map[attachmentKey]*mediaPart)
+	for i := len(parts) - 1; i >= 0; i-- {
+		p := parts[i]
+		if ctx.Err() != nil {
+			return req, mediaStats{}, false
+		}
+		key := p.key()
+		if latest := seen[key]; latest != nil {
+			p.duplicate, latest.lastCopy = true, true
+		} else {
+			seen[key] = p
 		}
 	}
-	target := min(mediaRetryTarget, len(req.Body)*7/8)
-	remaining, omitted := len(req.Body), 0
-	for i, raw := range input {
-		if remaining <= target || ctx.Err() != nil {
-			break
-		}
-		item := object(raw)
-		var parts []any
-		switch {
-		case i < lastAnswer && (item["type"] == "input_image" || item["type"] == "input_audio" || item["type"] == "input_file"):
-			// Standalone inputs have no role. Require a later assistant answer
-			// before considering them historical.
-			parts = input[i : i+1]
-		case i < lastUser && item["role"] == "user":
-			parts = array(item["content"])
-		case i < max(lastUser, lastCall) && (item["type"] == "function_call_output" || item["type"] == "custom_tool_call_output"):
-			parts = array(item["output"])
-		}
-		for j, v := range parts {
-			kind, size := inlineMedia(object(v))
-			if size == 0 {
-				continue
-			}
-			// Leave an explicit marker, including in media-only messages. Do not
-			// remove the containing tool result, call_id, or any neighboring text.
-			parts[j] = map[string]any{"type": "input_text", "text": "[Earlier " + kind + " omitted due to request size]"}
-			omitted++
-			remaining -= size
-			if remaining <= target {
+
+	size := len(req.Body)
+	var stats mediaStats
+	budget := previewBudget{}
+	// Preserve unique user material even if we cannot reach the target.
+	// Only a later full user copy can justify a user omission.
+	for _, step := range []struct {
+		user   bool
+		action string
+	}{
+		{false, "deduplicate"}, {false, "preview"}, {false, "omit"}, {false, "omit last copy"},
+		{true, "deduplicate"}, {true, "preview"},
+	} {
+		for _, p := range parts {
+			if size <= target || ctx.Err() != nil {
 				break
 			}
+			if !p.history || p.removed || p.user != step.user {
+				continue
+			}
+			switch step.action {
+			case "deduplicate":
+				if p.duplicate {
+					if saved := p.omit("(duplicate)"); saved > 0 {
+						size -= saved
+						stats.Deduplicated++
+					}
+				}
+			case "preview":
+				if previewEdge > 0 && !(p.user && p.lastCopy) && p.part["type"] == "input_image" {
+					if saved := p.compress(ctx, &budget, previewEdge, quality); saved > 0 {
+						size -= saved
+						stats.Compressed++
+					}
+				}
+			case "omit", "omit last copy":
+				if p.lastCopy != (step.action == "omit last copy") {
+					continue
+				}
+				wasPreview := p.replacement != nil
+				if saved := p.omit("due to request size"); saved > 0 {
+					if wasPreview {
+						stats.Compressed--
+					}
+					size -= saved
+					stats.Omitted++
+				}
+			}
 		}
 	}
-	if omitted == 0 || ctx.Err() != nil {
-		return req, false
+	if size >= len(req.Body) || ctx.Err() != nil {
+		return req, mediaStats{}, false
 	}
-	body, err := json.Marshal(obj)
-	if err != nil || len(body) >= len(req.Body) || ctx.Err() != nil {
-		return req, false
+	body := make([]byte, 0, size)
+	pos := 0
+	for _, p := range parts {
+		if p.replacement != nil {
+			body = append(body, req.Body[pos:p.start]...)
+			body = append(body, p.replacement...)
+			pos = p.end
+		}
 	}
-	core.MetaFrom(ctx).SetBodySizes(len(req.Body), len(body), omitted)
-	req.Body = body
-	req.Header = requestHeaders(obj, true)
-	return req, true
+	body = append(body, req.Body[pos:]...)
+	if len(body) != size || ctx.Err() != nil {
+		return req, mediaStats{}, false
+	}
+	req.Body, req.Header = body, requestHeaders(obj, true)
+	return req, stats, true
+}
+
+// Separate user originals from tool copies. Include metadata (format,
+// filename, detail, etc.) in deterministic key order without re-encoding
+// large payloads. These maps belong only to the optimizer.
+type attachmentKey struct {
+	user           bool
+	data, metadata string
+}
+
+func (p *mediaPart) key() attachmentKey {
+	parent, field := p.part, "image_url"
+	switch p.part["type"] {
+	case "input_audio":
+		field = "audio_url"
+		if nested := object(p.part["input_audio"]); nested["data"] == p.data {
+			parent, field = nested, "data"
+		}
+	case "input_file":
+		field = "file_data"
+	}
+	parent[field] = ""
+	meta, _ := json.Marshal(p.part)
+	parent[field] = p.data
+	return attachmentKey{p.user, p.data, string(meta)}
+}
+
+func (p *mediaPart) compress(ctx context.Context, budget *previewBudget, edge, quality int) int {
+	data := budget.preview(ctx, p.data, edge, quality)
+	if data == "" {
+		return 0
+	}
+	p.part["image_url"] = data
+	b, err := json.Marshal(p.part)
+	if err != nil || len(b) >= p.end-p.start {
+		return 0
+	}
+	p.replacement = b
+	return p.end - p.start - len(b)
+}
+
+func (p *mediaPart) omit(reason string) int {
+	text := "[Earlier " + p.kind + " omitted " + reason + "]"
+	b, _ := json.Marshal(map[string]string{"type": "input_text", "text": text})
+	before := p.end - p.start
+	if p.replacement != nil {
+		before = len(p.replacement)
+	}
+	if len(b) >= before {
+		return 0
+	}
+	p.replacement, p.removed = b, true
+	p.part["type"] = "input_text" // refresh the vision header
+	return before - len(b)
 }

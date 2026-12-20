@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
 
 	"github.com/CapSOSkw/ghc-proxy-go/internal/core"
 	"github.com/CapSOSkw/ghc-proxy-go/internal/httpx"
@@ -38,12 +39,44 @@ func relayResponses(ctx context.Context, out *sse.Writer, reset func(), up core.
 	}
 	if canRetry && ctx.Err() == nil {
 		retry, err := up.Do(ctx, req)
-		if err == nil {
+		// Only generic/transient retries fall back to their first error.
+		// A reduced request may instead hit a different limit or a network
+		// error. Such responses must never enter the size rejection cache.
+		reduced := failure.action == oversizedRequest
+		switch {
+		case err != nil:
+			if reduced {
+				if ctx.Err() == nil {
+					meta.SetError("upstream_error")
+					streamError(out, 502, "")
+				}
+				return
+			}
+		case retry.StatusCode/100 == 2:
 			meta.SetUpstreamStatus(retry.StatusCode)
-			if retry.StatusCode/100 == 2 {
-				failure = relayAttempt(ctx, out, reset, retry.Body, failure, release, false)
-			} else {
-				retry.Body.Close()
+			if reduced {
+				failure = nil
+			}
+			failure = relayAttempt(ctx, out, reset, retry.Body, failure, release, false)
+		default:
+			retry.Body.Close()
+			meta.SetUpstreamStatus(retry.StatusCode)
+			if retry.StatusCode == http.StatusRequestEntityTooLarge || reduced {
+				release()
+				if ctx.Err() != nil || loginError(ctx, nil, out, retry, nil) {
+					return
+				}
+				if retry.StatusCode == http.StatusRequestEntityTooLarge {
+					sizeFailed(ctx)
+					meta.SetError("request_too_large")
+					if writeSizeError(ctx, nil, out) {
+						return
+					}
+				} else {
+					meta.SetError("upstream_http_error")
+				}
+				streamError(out, retry.StatusCode, retry.Header.Get("Retry-After"))
+				return
 			}
 		}
 	}
@@ -52,8 +85,16 @@ func relayResponses(ctx context.Context, out *sse.Writer, reset func(), up core.
 		if ctx.Err() != nil {
 			return
 		}
-		meta.SetError(failure.kind)
 		recordUsage(meta, failure.usage)
+		if failure.action == oversizedRequest {
+			sizeFailed(ctx)
+			meta.SetError("request_too_large")
+			if writeStreamSizeError(ctx, out) {
+				return
+			}
+		} else {
+			meta.SetError(failure.kind)
+		}
 		_ = out.Raw(failure.frames)
 	}
 }
@@ -68,7 +109,7 @@ func relayAttempt(ctx context.Context, out *sse.Writer, reset func(), body io.Re
 	// Each attempt can echo the same large tool list. Keep the original
 	// failure separate from this attempt's 256 KiB prelude.
 	var pending bytes.Buffer
-	committed, terminal := false, false
+	committed, terminal, visible := false, false, false
 	for ctx.Err() == nil {
 		ev, err := reader.Next()
 		if err != nil {
@@ -82,7 +123,7 @@ func relayAttempt(ctx context.Context, out *sse.Writer, reset func(), body io.Re
 			if pending.Len() != 0 && out.Raw(pending.Bytes()) != nil {
 				return nil
 			}
-			if err != io.EOF && !terminal {
+			if !terminal && (err != io.EOF || !mayRetry && currentTurn(ctx) != nil && currentTurn(ctx).info.SizeRejected) {
 				meta.SetError("upstream_stream_error")
 				streamError(out, 502, "")
 			}
@@ -106,10 +147,25 @@ func relayAttempt(ctx context.Context, out *sse.Writer, reset func(), body io.Re
 					continue
 				}
 			case "response.failed", "error":
+				action := recoveryFor(data)
+				// Oversized errors can echo the entire request. Bound memory
+				// and never send those details to a Codex client.
+				if action == oversizedRequest && !hasOutput(response) {
+					if mayRetry && ctx.Value(codexClientKey{}) == true {
+						return &bufferedFailure{action: action, kind: kind, usage: object(response["usage"])}
+					}
+					if !mayRetry || pending.Len()+len(ev.Data) > maxPrelude {
+						release()
+						if ctx.Err() != nil {
+							return nil
+						}
+						finishSizeEvent(ctx, out, meta, ev, response, pending.Bytes())
+						return nil
+					}
+				}
 				if fallback != nil && !hasOutput(response) {
 					return fallback
 				}
-				action := recoveryFor(data)
 				temporary := kind == "response.failed" && response != nil && retryable(data, response)
 				if mayRetry && !hasOutput(response) && (action != unchanged || temporary) {
 					frame := encodeEvent(ev)
@@ -131,7 +187,14 @@ func relayAttempt(ctx context.Context, out *sse.Writer, reset func(), body io.Re
 			fallback = nil
 		}
 		if !terminal && isTerminal(kind) {
+			if !visible && (kind == "error" || kind == "response.failed") && recoveryFor(data) == oversizedRequest && !hasOutput(response) {
+				finishSizeEvent(ctx, out, meta, ev, response, pending.Bytes())
+				return nil
+			}
 			terminal = true
+			if kind == "response.completed" {
+				sizeAccepted(ctx)
+			}
 			if kind == "response.failed" || kind == "error" {
 				meta.SetError(kind)
 			}
@@ -148,6 +211,9 @@ func relayAttempt(ctx context.Context, out *sse.Writer, reset func(), body io.Re
 			}
 			pending = bytes.Buffer{}
 		}
+		if hasOutput(response) || (kind != "response.created" && kind != "response.queued" && kind != "response.in_progress") {
+			visible = true
+		}
 		if ids.stabilize(kind, data) {
 			ev.Data, err = json.Marshal(data)
 			if err != nil {
@@ -162,6 +228,21 @@ func relayAttempt(ctx context.Context, out *sse.Writer, reset func(), body io.Re
 		reset()
 	}
 	return nil
+}
+
+// For a final size rejection, preserve the native stream for other
+// clients while making the failure terminal for Codex. Never replay here.
+func finishSizeEvent(ctx context.Context, out *sse.Writer, meta core.RequestMeta, ev sse.Event, response map[string]any, pending []byte) {
+	sizeFailed(ctx)
+	meta.SetError("request_too_large")
+	recordUsage(meta, object(response["usage"]))
+	if writeStreamSizeError(ctx, out) {
+		return
+	}
+	if len(pending) > 0 && out.Raw(pending) != nil {
+		return
+	}
+	_ = out.Raw(encodeEvent(ev))
 }
 
 func hasOutput(response map[string]any) bool {
