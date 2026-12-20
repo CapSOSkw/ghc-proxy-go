@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"time"
@@ -41,7 +42,7 @@ func keepalive(ctx context.Context, cancel context.CancelFunc, w *sse.Writer, fi
 	return func() { timer.Reset(interval) }, func() { close(quit); <-done }
 }
 
-func serveStream(ctx context.Context, cancel context.CancelFunc, w http.ResponseWriter, d core.Deps, req core.UpstreamRequest) {
+func serveStream(ctx context.Context, cancel context.CancelFunc, w http.ResponseWriter, d core.Deps, req core.UpstreamRequest, release func()) {
 	out := sse.NewWriter(w)
 	interval := d.Config.SSEKeepaliveInterval.D()
 	responses := req.Path == responsesPath
@@ -56,7 +57,7 @@ func serveStream(ctx context.Context, cancel context.CancelFunc, w http.Response
 		}
 		reset, stop = keepalive(ctx, cancel, out, grace, interval)
 	}
-	resp, err := d.Upstream.Do(ctx, req)
+	resp, retried, err := doRequest(ctx, d.Upstream, req)
 	if stop != nil {
 		switch {
 		case err != nil || resp.StatusCode/100 != 2:
@@ -67,6 +68,12 @@ func serveStream(ctx context.Context, cancel context.CancelFunc, w http.Response
 		}
 	}
 	meta := core.MetaFrom(ctx)
+	if responses && (err != nil || resp.StatusCode/100 != 2) && loginError(ctx, w, out, resp, err) {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			if out.Started() {
@@ -94,6 +101,9 @@ func serveStream(ctx context.Context, cancel context.CancelFunc, w http.Response
 			stop()
 		}
 		resp.Body.Close()
+		if responses {
+			loginError(ctx, w, out, nil, nil)
+		}
 		return
 	}
 	if stop == nil {
@@ -101,11 +111,36 @@ func serveStream(ctx context.Context, cancel context.CancelFunc, w http.Response
 	}
 	defer stop()
 	if responses {
-		relayResponses(ctx, out, reset, d.Upstream, req, resp.Body)
+		relayResponses(ctx, out, reset, d.Upstream, req, resp.Body, release, retried)
+		loginError(ctx, w, out, nil, nil)
 	} else {
 		defer resp.Body.Close()
 		relayChat(ctx, out, reset, resp.Body)
 	}
+}
+
+// GitHub authentication is upstream of the local API key. Do not tell
+// Codex that its own credential has expired when a GitHub login changes.
+func loginError(ctx context.Context, w http.ResponseWriter, out *sse.Writer, resp *http.Response, err error) bool {
+	code, msg := "upstream_auth_required", "Sign in to GitHub Copilot in the dashboard, then retry this turn in the same conversation"
+	unauthorized := resp != nil && resp.StatusCode == http.StatusUnauthorized
+	if errors.Is(context.Cause(ctx), errLoginChanged) {
+		code, msg = "login_changed", errLoginChanged.Error()
+	} else if ctx.Err() != nil || (!unauthorized && !errors.Is(err, core.ErrNotSignedIn)) {
+		return false
+	}
+	meta := core.MetaFrom(ctx)
+	meta.SetError(code)
+	if resp != nil {
+		meta.SetUpstreamStatus(resp.StatusCode)
+	}
+	if out != nil && out.Started() {
+		payload, _ := json.Marshal(map[string]any{"type": "error", "code": code, "message": msg, "param": nil, "sequence_number": 0, "status": 503})
+		_ = out.Event("error", payload)
+	} else {
+		httpx.OpenAIError(w, 503, "server_error", code, msg)
+	}
+	return true
 }
 
 func streamError(out *sse.Writer, status int, retryAfter string) {

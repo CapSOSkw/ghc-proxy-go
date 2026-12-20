@@ -60,6 +60,8 @@ type Manager struct {
 	status             Status
 	credential         credential
 	wake               chan struct{}
+	loginCtx           context.Context
+	endLogin           context.CancelFunc
 	refreshAt, retryAt time.Time
 	backoff            time.Duration
 	epoch              uint64 // invalidates outstanding exchanges even on re-login with the same token
@@ -83,6 +85,7 @@ func NewManager(cfg *config.Config, client *http.Client, log *slog.Logger) *Mana
 	hc := *client
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	m := &Manager{cfg: cfg, client: &hc, command: exec.CommandContext, wake: make(chan struct{}, 1)}
+	m.loginCtx, m.endLogin = context.WithCancel(context.Background())
 	m.status.DeviceFlow.Status = "idle"
 	m.credential.Access = strings.TrimSpace(os.Getenv(config.EnvGitHubToken))
 	m.status.Source = "environment"
@@ -122,11 +125,24 @@ func (m *Manager) Status() Status {
 	return s
 }
 
+// LoginContext ends on explicit login or logout, never on routine renewal.
+func (m *Manager) LoginContext() context.Context {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.loginCtx
+}
+
+func (m *Manager) changeLoginLocked() {
+	m.epoch++
+	m.endLogin()
+	m.loginCtx, m.endLogin = context.WithCancel(context.Background())
+}
+
 // Logout deletes github_token.txt and invalidates pending logins and refreshes.
 func (m *Manager) Logout() error {
 	m.mu.Lock()
 	m.cancelLocked()
-	m.epoch++
+	m.changeLoginLocked()
 	m.credential = credential{}
 	m.notifyLocked()
 	m.cache = core.CopilotToken{Generation: m.cache.Generation}
@@ -203,7 +219,7 @@ func (m *Manager) login(ctx context.Context, key fingerprint, token credential, 
 	} else {
 		m.finishLocked("success", "")
 	}
-	m.epoch++
+	m.changeLoginLocked()
 	m.credential, m.status.Source = token, "file"
 	m.flight = nil
 	m.store(session, m.key())

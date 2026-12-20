@@ -52,6 +52,19 @@ func New(cfg *config.Config, tokens core.TokenSource, client *http.Client, log *
 	return &Client{cfg: cfg, tokens: tokens, http: client}
 }
 
+// A Responses stream can report expiry inside an HTTP 200. Bind recovery to
+// the exact token used on this attempt, including during concurrent renewals.
+type responseBody struct {
+	io.ReadCloser
+	tokens core.TokenSource
+	used   core.CopilotToken
+}
+
+func (b *responseBody) RefreshExpiredSession(ctx context.Context) error {
+	_, err := b.tokens.RefreshAfterRejection(ctx, b.used)
+	return err
+}
+
 // Do implements core.Upstream.
 func (c *Client) Do(ctx context.Context, req core.UpstreamRequest) (*http.Response, error) {
 	token, err := c.tokens.Token(ctx)
@@ -59,6 +72,9 @@ func (c *Client) Do(ctx context.Context, req core.UpstreamRequest) (*http.Respon
 		return nil, err
 	}
 	first, err := c.send(ctx, req, token)
+	if err == nil && req.Path == "/v1/responses" && first.StatusCode/100 == 2 {
+		first.Body = &responseBody{first.Body, c.tokens, token}
+	}
 	if err != nil || (first.StatusCode != 401 && first.StatusCode != 403) {
 		return first, err
 	}

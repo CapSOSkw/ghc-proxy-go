@@ -93,16 +93,26 @@ func serve(w http.ResponseWriter, r *http.Request, d core.Deps, path string) {
 	req := core.UpstreamRequest{Method: http.MethodPost, Path: path, Body: body, Header: requestHeaders(obj, responses)}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	release := func() {}
+	if responses {
+		ctx, release = watchLogin(ctx, d.Tokens)
+		defer release()
+	}
 	if stream {
-		serveStream(ctx, cancel, w, d, req)
+		serveStream(ctx, cancel, w, d, req, release)
 		return
 	}
-	resp, err := d.Upstream.Do(ctx, req)
+	resp, _, err := doRequest(ctx, d.Upstream, req)
+	if err == nil {
+		defer resp.Body.Close()
+	}
+	if responses && loginError(ctx, w, nil, resp, err) {
+		return
+	}
 	if err != nil {
 		sendError(w, meta, err)
 		return
 	}
-	defer resp.Body.Close()
 	meta.SetUpstreamStatus(resp.StatusCode)
 	if resp.StatusCode/100 != 2 {
 		meta.SetError("upstream_http_error")
@@ -110,6 +120,9 @@ func serve(w http.ResponseWriter, r *http.Request, d core.Deps, path string) {
 		return
 	}
 	data, err := io.ReadAll(resp.Body)
+	if responses && err != nil && loginError(ctx, w, nil, nil, err) {
+		return
+	}
 	if err != nil {
 		sendError(w, meta, err)
 		return

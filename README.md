@@ -25,6 +25,12 @@ The running proxy refreshes the Copilot session in the background, including whi
 - **Import from gh** records the verified GitHub account when available. After a 401 the proxy can pick up a newer CLI credential for that same account. To enable this on a legacy plain-text import, use **Import from gh** once.
 - Revoked authorizations, expired refresh tokens and expired manually supplied or environment tokens require a new login or replacement. Older plain-text logins still work for Copilot session renewal.
 
+### Continue a Codex conversation after signing in again
+
+Sign back in from the dashboard, then retry the failed turn in the **same Codex conversation** if the client has not already retried. A new login releases requests still waiting for their first output on the old login. Normal background renewal leaves streams running. If a client remains stuck locally, stop that turn and send the follow-up in the same conversation.
+
+The proxy treats an upstream login failure separately from an invalid local API key. An explicit pre-output expiry event can refresh the Copilot session. When the provider specifically rejects encrypted history, the proxy retries once without the stale reasoning items and optional encrypted fields on tool calls and results. This changes only the outgoing request. It keeps visible messages, tool calls, results and their IDs, and never edits Codex session files. Once output has started, the proxy does not replay the turn.
+
 ### Update from the dashboard
 
 Click **Update** in the header. This checks the latest stable `vX.Y.Z` release of **CapSOSkw/ghc-proxy-go**. The proxy downloads the matching archive only for a newer release (or a `dev` build), verifies its size and GitHub SHA-256 digest, then runs its version command. It keeps the previous executable as `.previous` beside the new one. The executable directory must be writable.

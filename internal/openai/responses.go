@@ -16,25 +16,41 @@ const maxPrelude = 256 << 10
 type bufferedFailure struct {
 	frames []byte
 	usage  map[string]any
+	kind   string
+	action recovery
 }
 
-func relayResponses(ctx context.Context, out *sse.Writer, reset func(), up core.Upstream, req core.UpstreamRequest, body io.ReadCloser) {
-	failure := relayAttempt(ctx, out, reset, body, nil)
+func relayResponses(ctx context.Context, out *sse.Writer, reset func(), up core.Upstream, req core.UpstreamRequest, body io.ReadCloser, release func(), retried bool) {
+	failure := relayAttempt(ctx, out, reset, body, nil, release, !retried)
 	if failure == nil || ctx.Err() != nil {
 		return
 	}
 	meta := core.MetaFrom(ctx)
-	retry, err := up.Do(ctx, req)
-	if err == nil {
-		meta.SetUpstreamStatus(retry.StatusCode)
-		if retry.StatusCode/100 == 2 {
-			failure = relayAttempt(ctx, out, reset, retry.Body, failure)
-		} else {
-			retry.Body.Close()
+	canRetry := true
+	switch failure.action {
+	case staleHistory:
+		req, canRetry = repairHistory(req)
+	case expiredSession:
+		lease, ok := body.(interface{ RefreshExpiredSession(context.Context) error })
+		canRetry = ok && lease.RefreshExpiredSession(ctx) == nil
+	}
+	if canRetry && ctx.Err() == nil {
+		retry, err := up.Do(ctx, req)
+		if err == nil {
+			meta.SetUpstreamStatus(retry.StatusCode)
+			if retry.StatusCode/100 == 2 {
+				failure = relayAttempt(ctx, out, reset, retry.Body, failure, release, false)
+			} else {
+				retry.Body.Close()
+			}
 		}
 	}
-	if failure != nil && ctx.Err() == nil {
-		meta.SetError("response.failed")
+	if failure != nil {
+		release()
+		if ctx.Err() != nil {
+			return
+		}
+		meta.SetError(failure.kind)
 		recordUsage(meta, failure.usage)
 		_ = out.Raw(failure.frames)
 	}
@@ -42,7 +58,7 @@ func relayResponses(ctx context.Context, out *sse.Writer, reset func(), up core.
 
 // Buffer only lifecycle events. A keepalive commits the HTTP status, but
 // does not commit the client to a particular upstream response ID.
-func relayAttempt(ctx context.Context, out *sse.Writer, reset func(), body io.ReadCloser, fallback *bufferedFailure) *bufferedFailure {
+func relayAttempt(ctx context.Context, out *sse.Writer, reset func(), body io.ReadCloser, fallback *bufferedFailure, release func(), mayRetry bool) *bufferedFailure {
 	defer body.Close()
 	meta := core.MetaFrom(ctx)
 	reader := sse.NewReader(body)
@@ -56,6 +72,10 @@ func relayAttempt(ctx context.Context, out *sse.Writer, reset func(), body io.Re
 		if err != nil {
 			if ctx.Err() != nil || fallback != nil {
 				return fallback
+			}
+			release()
+			if ctx.Err() != nil {
+				return nil
 			}
 			if pending.Len() != 0 && out.Raw(pending.Bytes()) != nil {
 				return nil
@@ -87,13 +107,23 @@ func relayAttempt(ctx context.Context, out *sse.Writer, reset func(), body io.Re
 				if fallback != nil && !hasOutput(response) {
 					return fallback
 				}
-				if kind == "response.failed" && response != nil && retryable(data, response) {
+				action := recoveryFor(data)
+				temporary := kind == "response.failed" && response != nil && retryable(data, response)
+				if mayRetry && !hasOutput(response) && (action != unchanged || temporary) {
 					frame := encodeEvent(ev)
 					if pending.Len()+len(frame) <= maxPrelude {
 						pending.Write(frame)
-						return &bufferedFailure{pending.Bytes(), object(response["usage"])}
+						usage := object(response["usage"])
+						if usage == nil {
+							usage = object(data["usage"])
+						}
+						return &bufferedFailure{frames: pending.Bytes(), usage: usage, kind: kind, action: action}
 					}
 				}
+			}
+			release()
+			if ctx.Err() != nil {
+				return nil
 			}
 			committed = true
 			fallback = nil
@@ -122,7 +152,9 @@ func relayAttempt(ctx context.Context, out *sse.Writer, reset func(), body io.Re
 				return nil
 			}
 		}
-		if out.Raw(encodeEvent(ev)) != nil || ev.IsDone() {
+		// A provider may leave the socket open after reporting an error.
+		failed := kind == "response.failed" || kind == "error" && (data["error"] != nil || data["code"] != nil || data["message"] != nil)
+		if out.Raw(encodeEvent(ev)) != nil || ev.IsDone() || failed {
 			return nil
 		}
 		reset()

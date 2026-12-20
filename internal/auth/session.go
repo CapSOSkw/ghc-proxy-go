@@ -125,6 +125,9 @@ func (m *Manager) session(ctx context.Context, rejected *core.CopilotToken) (cor
 		m.setError(err.Error(), needsSignIn)
 		m.retryLocked(err)
 		f.err = err
+		if needsSignIn {
+			f.err = errors.Join(core.ErrNotSignedIn, err)
+		}
 		if !m.status.NeedsSignIn && rejected == nil && key == m.cacheKey && time.Now().Before(m.cache.ExpiresAt) {
 			// A temporary outage during early renewal should not interrupt
 			// requests that can still use the old session.
