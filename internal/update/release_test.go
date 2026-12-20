@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -40,7 +42,15 @@ type transport func(*http.Request) (*http.Response, error)
 
 func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestPrivateRelease(t *testing.T) {
+func TestAnonymousRelease(t *testing.T) {
+	t.Setenv("GHC_PROXY_GO_UPDATE_TOKEN", "ignored")
+	t.Setenv("GHC_PROXY_GO_GITHUB_TOKEN", "ignored")
+	t.Setenv("GH_TOKEN", "ignored")
+	t.Setenv("GITHUB_TOKEN", "ignored")
+	jar, _ := cookiejar.New(nil)
+	apiURL, _ := url.Parse(api)
+	jar.SetCookies(apiURL, []*http.Cookie{{Name: "session", Value: "fixture", Path: "/"}})
+
 	data := "archive"
 	suffix := ".tar.gz"
 	if runtime.GOOS == "windows" {
@@ -52,8 +62,8 @@ func TestPrivateRelease(t *testing.T) {
 		h := http.Header{}
 		status := 200
 		body := data
-		if r.URL.Host == "api.github.com" && r.Header.Get("Authorization") != "Bearer fixture" {
-			t.Fatal("missing authentication")
+		if r.Header.Values("Authorization") != nil || r.Header.Values("Cookie") != nil || r.URL.User != nil {
+			t.Fatal("release requests must be anonymous")
 		}
 		switch r.URL.String() {
 		case api + "latest":
@@ -65,29 +75,46 @@ func TestPrivateRelease(t *testing.T) {
 			h.Set("Location", redirect)
 			status = 302
 		case "https://release-assets.githubusercontent.com/example":
-			if r.Header.Get("Authorization") != "" {
-				t.Fatal("credential leaked to asset host")
-			}
 		default:
 			t.Fatal("unexpected request", r.URL.Host)
 		}
 		return &http.Response{Request: r, StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
-	c := client{hc, "fixture"}
-	tag, b, err := c.fetch(t.Context(), "dev")
+	hc.Jar = jar
+	// The public entry point must also ignore configured credentials.
+	if tag, restart, err := Install(t.Context(), hc, "v1.0.0"); err != nil || tag != "v1.0.0" || restart != nil {
+		t.Fatal("unexpected current-version result", tag, err)
+	}
+	if hc.Jar != jar {
+		t.Fatal("changed shared HTTP client")
+	}
+	tag, b, err := fetch(t.Context(), hc, "dev")
 	if err != nil || tag != "v1.0.0" || string(b) != data {
 		t.Fatal(tag, err)
 	}
 	data = "changed"
-	if _, _, err := c.fetch(t.Context(), "dev"); err == nil {
+	if _, _, err := fetch(t.Context(), hc, "dev"); err == nil {
 		t.Fatal("accepted wrong hash")
 	}
-	if _, b, err := c.fetch(t.Context(), tag); err != nil || b != nil {
+	if _, b, err := fetch(t.Context(), hc, tag); err != nil || b != nil {
 		t.Fatal("downloaded same release")
 	}
 	redirect = "https://other.example/asset"
-	if _, _, err := c.fetch(t.Context(), "dev"); err == nil {
+	if _, _, err := fetch(t.Context(), hc, "dev"); err == nil {
 		t.Fatal("followed unexpected redirect")
+	}
+}
+
+func TestAnonymousRateLimit(t *testing.T) {
+	for _, status := range []int{403, 429} {
+		hc := &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+			h := http.Header{}
+			h.Set("X-RateLimit-Remaining", "0")
+			return &http.Response{StatusCode: status, Header: h, Body: http.NoBody}, nil
+		})}
+		if _, restart, err := Install(t.Context(), hc, "dev"); err == nil || !strings.Contains(err.Error(), "rate limited") || restart != nil {
+			t.Fatal("unexpected rate-limit result", status, err)
+		}
 	}
 }
 

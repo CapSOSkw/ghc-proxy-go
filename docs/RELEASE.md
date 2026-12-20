@@ -4,7 +4,7 @@
 
 ## macOS 与 Linux
 
-当前私有仓库为 `CapSOSkw/ghc-proxy-go`。以下示例使用 Bash、Go 1.27、Git、tar、gzip、zip、GitHub CLI 以及 sha256sum 或 shasum。发布前核对远端及分支，完成测试、审查和批准。首次发布使用 `v0.1.0`，后续递增版本。试包可使用 `./scripts/build-release.sh --allow-dirty v0.1.0 路径`，不要上传试包。
+当前公开仓库为 `CapSOSkw/ghc-proxy-go`。以下示例使用 Bash、Go 1.27、Git、tar、gzip、zip、GitHub CLI 以及 sha256sum 或 shasum。发布前核对远端及分支，完成测试、审查和批准。首次发布使用 `v0.1.0`，后续递增版本。试包可使用 `./scripts/build-release.sh --allow-dirty v0.1.0 路径`，不要上传试包。
 
 ```sh
 set -eu
@@ -23,7 +23,7 @@ cmp dist/SHA256SUMS.txt "$download/SHA256SUMS.txt"
 go run ./tools/verifybin -version "$version" "$download"
 ```
 
-提前将 `notes` 设为仓库外的发布说明文件。每次构建需要空的输出目录。发布后用独立配置目录启动旧版，在 WebUI 点击 **Update**，确认重启后 `/health` 返回目标版本，再次点击应显示已是最新版。
+提前将 `notes` 设为仓库外的发布说明文件。每次构建需要空的输出目录。发布后用独立配置目录启动支持匿名更新的旧版或测试构建，确保未提供 GitHub 凭据，在 WebUI 点击 **Update**，确认重启后 `/health` 返回目标版本，再次点击应显示已是最新版。
 
 ## Windows PowerShell 仅本地试包
 

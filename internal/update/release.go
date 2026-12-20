@@ -9,15 +9,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"os/exec"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
-
-	"github.com/CapSOSkw/ghc-proxy-go/internal/ghcli"
 )
 
 const api = "https://api.github.com/repos/CapSOSkw/ghc-proxy-go/releases/"
@@ -86,30 +81,11 @@ func (r release) archive() (asset, error) {
 	return asset{}, errors.New("no verified release archive for this platform")
 }
 
-// The updater has separate repository permissions. Never use the Copilot login.
-func repositoryToken(ctx context.Context) (string, error) {
-	if s := strings.TrimSpace(os.Getenv("GHC_PROXY_GO_UPDATE_TOKEN")); s != "" {
-		return s, nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, ghcli.Path(), "auth", "token", "--hostname", "github.com")
-	cmd.Env = append(os.Environ(), "GH_TOKEN=", "GITHUB_TOKEN=")
-	b, err := cmd.Output()
-	token := strings.TrimSpace(string(b))
-	if err != nil || token == "" {
-		return "", errors.New("sign in with gh auth login or set GHC_PROXY_GO_UPDATE_TOKEN with repository read access")
-	}
-	return token, nil
-}
-
-type client struct {
-	http  *http.Client
-	token string
-}
-
-func (c client) get(ctx context.Context, path, accept string, limit int64) ([]byte, error) {
-	hc := *c.http
+// Public release requests use the configured network transport, without
+// a GitHub login, cookies or any credentials from the Copilot session.
+func get(ctx context.Context, client *http.Client, path, accept string, limit int64) ([]byte, error) {
+	hc := *client
+	hc.Jar = nil
 	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		// Only release assets may redirect. Signed download links do not need credentials.
 		req.Header.Del("Authorization")
@@ -123,7 +99,6 @@ func (c client) get(ctx context.Context, path, accept string, limit int64) ([]by
 	if err != nil {
 		return nil, errors.New("invalid release URL")
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", "ghc-proxy-go-updater")
 	resp, err := hc.Do(req)
@@ -132,8 +107,11 @@ func (c client) get(ctx context.Context, path, accept string, limit int64) ([]by
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 404 {
-			return nil, fmt.Errorf("GitHub returned HTTP %d. Check repository access and that a release is published", resp.StatusCode)
+		if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode == http.StatusForbidden && (resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.Header.Get("Retry-After") != "")) {
+			return nil, errors.New("GitHub release requests are rate limited. Try again later")
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, errors.New("GitHub release or download not found. Check the public Releases page")
 		}
 		return nil, fmt.Errorf("release download returned HTTP %d", resp.StatusCode)
 	}
@@ -144,8 +122,8 @@ func (c client) get(ctx context.Context, path, accept string, limit int64) ([]by
 	return data, nil
 }
 
-func (c client) fetch(ctx context.Context, current string) (string, []byte, error) {
-	raw, err := c.get(ctx, "latest", "application/vnd.github+json", 2<<20)
+func fetch(ctx context.Context, client *http.Client, current string) (string, []byte, error) {
+	raw, err := get(ctx, client, "latest", "application/vnd.github+json", 2<<20)
 	if err != nil {
 		return "", nil, err
 	}
@@ -161,7 +139,7 @@ func (c client) fetch(ctx context.Context, current string) (string, []byte, erro
 	if err != nil {
 		return "", nil, err
 	}
-	data, err := c.get(ctx, "assets/"+strconv.FormatInt(a.ID, 10), "application/octet-stream", a.Size)
+	data, err := get(ctx, client, "assets/"+strconv.FormatInt(a.ID, 10), "application/octet-stream", a.Size)
 	if err != nil {
 		return "", nil, err
 	}

@@ -37,7 +37,9 @@ Click **Update** in the header. This checks the latest stable `vX.Y.Z` release o
 
 The proxy stops accepting new connections while existing requests finish, then restarts with the same arguments. The dashboard reconnects automatically. Saved settings and login are preserved. In-memory history starts empty. If the replacement cannot launch, the proxy attempts to restore the backup. For manual recovery, stop the proxy and rename the backup to the original executable name.
 
-This is a private repository. Sign in with `gh auth login` as a user with repository access, or set `GHC_PROXY_GO_UPDATE_TOKEN` for the proxy process to a fine-grained token with **Contents: Read-only** on this repository. The updater never uses the saved Copilot credential. Downloads follow the proxy settings.
+Starting with v0.1.2, **Update** checks and downloads public releases anonymously. No GitHub CLI, token or Copilot login is required for updates. Downloads follow the proxy settings. GitHub may temporarily rate-limit anonymous checks.
+
+If v0.1.0 or v0.1.1 asks for GitHub credentials, download the matching [release archive](https://github.com/CapSOSkw/ghc-proxy-go/releases/latest) in your browser and verify its checksum. Stop the old proxy, replace only the executable and start it again with the same configuration directory. Future updates can use the button without signing in.
 
 ### macOS first launch
 

@@ -71,11 +71,7 @@ func unpack(data []byte, windows bool, dest io.Writer) error {
 // Install verifies the download and runs its version command before replacing
 // the current executable. A nil restart function means the build is current.
 func Install(ctx context.Context, hc *http.Client, current string) (string, func() error, error) {
-	token, err := repositoryToken(ctx)
-	if err != nil {
-		return "", nil, err
-	}
-	tag, data, err := (client{hc, token}).fetch(ctx, current)
+	tag, data, err := fetch(ctx, hc, current)
 	if err != nil || data == nil {
 		return tag, nil, err
 	}
