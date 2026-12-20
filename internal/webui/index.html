@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ghc-proxy-go · Local dashboard</title>
+<style>
+:root { color-scheme:light; font:15px/1.5 system-ui,sans-serif; color:#172d38; background:#f2f5f6; --line:#dae2e6; --muted:#526975; --accent:#006e62 }
+* { box-sizing:border-box }
+body,h1,h2,p,pre { margin:0 }
+header { background:#122f3b; color:white }
+main,.bar { width:min(1160px,94%); margin:auto }
+.bar,.row,.actions { display:flex; align-items:center; flex-wrap:wrap; gap:10px }
+.bar,.row { justify-content:space-between }
+.bar { min-height:72px; padding:14px 0 }
+h1 { font-size:20px; display:flex; gap:12px; align-items:center }
+h1 span { font:700 19px monospace; color:#89e9cc }
+#update { background:transparent; color:white; border-color:#86a8b3; padding:6px 14px }
+#update:hover { background:#244754 }
+#updateStatus { margin:0; padding:12px 16px; border-radius:8px; background:#def5ed; color:#005447 }
+#updateStatus.error { background:#fce9e4; color:#922d17 }
+#server { color:#cfe5eb; font:14px monospace }
+main { margin:24px auto 48px; display:grid; grid-template-columns:1fr 1fr; gap:18px }
+section { background:white; border:1px solid var(--line); border-radius:12px; padding:22px; min-width:0; box-shadow:0 2px 4px #11263406 }
+.wide { grid-column:1/-1 }
+h2 { font-size:18px; letter-spacing:-.4px }
+p,small,summary { color:var(--muted); font-size:14px; overflow-wrap:anywhere }
+p:not(:empty),.actions,details,pre { margin-top:14px }
+summary { cursor:pointer }
+button,select,input,.button { border:1px solid #b9cbd1; border-radius:7px; background:white; color:#193c47; padding:8px 13px; font:600 14px/1.4 system-ui; text-decoration:none; cursor:pointer }
+input { font-weight:400; max-width:100%; cursor:text; min-width:0; flex:1 }
+button:hover,.button:hover { background:#edf4f5 }
+.primary { background:var(--accent); color:white; border-color:transparent }
+.primary:hover { background:#04564e }
+button:disabled { opacity:.55; cursor:wait }
+:focus-visible { outline:3px solid #2882ce; outline-offset:2px }
+#state { background:#eef3f5; padding:4px 12px; font-size:13px; font-weight:650; border-radius:30px }
+#state.ok { background:#d8f5e8; color:#005447 }
+#code { font:bold 20px monospace; letter-spacing:1px }
+a { color:var(--accent) }
+.error { color:#a4341a; white-space:pre-line }
+.scroll { overflow:auto; max-height:330px; margin-top:14px }
+table { width:100%; border-collapse:collapse; text-align:left; font-size:14px; white-space:nowrap; font-variant-numeric:tabular-nums }
+th,td { padding:10px 12px; border-bottom:1px solid var(--line) }
+th { background:#f4f7f8; color:var(--muted); position:sticky; top:0; font-size:13px }
+pre { padding:14px; overflow:auto; max-height:240px; background:#112e39; color:#daf5ee; border-radius:8px; font-size:13px }
+.switch { position:relative; display:inline-flex; align-items:center; gap:10px; font-size:14px; font-weight:650; cursor:pointer }
+.switch input { position:absolute; opacity:0; width:1px; height:1px; margin:0 }
+.track { width:42px; height:24px; border-radius:12px; background:#b9cbd1; position:relative; flex:none; transition:background .15s }
+.track::after { content:''; position:absolute; top:3px; left:3px; width:18px; height:18px; border-radius:50%; background:white; box-shadow:0 1px 2px #0003; transition:transform .15s }
+.switch input:checked + .track { background:var(--accent) }
+.switch input:checked + .track::after { transform:translateX(18px) }
+.switch input:focus-visible + .track { outline:3px solid #2882ce; outline-offset:2px }
+.switch input:disabled + .track { opacity:.55 }
+#route { color:#193c47; font-weight:600 }
+[hidden] { display:none }
+@media(max-width:800px){ main { grid-template-columns:100%; margin-top:14px; gap:14px } section { padding:16px } }
+</style>
+</head>
+<body>
+<header><div class="bar"><h1><span aria-hidden="true">&gt;_</span> ghc-proxy-go</h1><div class="row"><div id="server">Connecting…</div><button id="update" title="Install the latest stable GitHub release and restart">Update</button></div></div></header>
+<main>
+<p class="wide" id="updateStatus" role="status" hidden></p>
+<p class="wide error" id="connection" role="alert" hidden></p>
+<section id="account">
+  <div class="row"><h2>GitHub Copilot</h2><span id="state" role="status">Checking…</span></div>
+  <p id="identity"></p>
+  <p class="error" id="errors"></p>
+  <p id="rejection"></p>
+  <div id="device" hidden>
+    <p id="phase" role="status"></p>
+    <div class="actions"><strong id="code"></strong><a id="verify" target="_blank" rel="noopener noreferrer" hidden>Open GitHub ↗</a><small id="countdown"></small></div>
+  </div>
+  <div class="actions">
+    <button class="primary" id="device-login">Sign in with GitHub</button>
+    <button id="cancel" hidden>Cancel login</button>
+    <button id="import-gh">Import from gh</button>
+    <button id="logout" hidden>Log out</button>
+  </div>
+  <details id="manual"><summary>Use a GitHub token</summary>
+    <form class="actions" id="token"><input required type="password" autocomplete="off" aria-label="GitHub token" placeholder="GitHub token"><button>Validate &amp; save</button></form>
+  </details>
+  <p class="error" role="alert" id="loginError"></p>
+</section>
+<section>
+  <h2>Client configuration</h2>
+  <p>Choose a file to preview or download. Settings can contain your local API key. Keep them private.</p>
+  <div class="actions">
+    <select id="target" aria-label="Configuration file">
+      <option value="codex-catalog">Codex model catalog</option>
+      <option value="codex-config">Codex config.toml</option>
+      <option value="claude-settings">Claude settings.json</option>
+    </select>
+    <button id="preview">Preview</button><a class="button" id="download" download>Download</a>
+  </div>
+  <div id="contents" hidden>
+    <pre id="content" tabindex="0"></pre>
+    <div class="actions"><button id="copy">Copy</button><button id="hide">Hide</button></div>
+  </div>
+  <p id="exportStatus" role="status"></p>
+</section>
+<section class="wide" id="network">
+  <div class="row"><h2>Upstream proxy</h2><label class="switch"><input type="checkbox" role="switch" id="proxyOn"><span class="track" aria-hidden="true"></span><span id="proxyState">Off</span></label></div>
+  <p id="route" role="status"></p>
+  <form class="actions" id="proxyForm"><input id="proxyUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:10808" aria-label="Proxy URL"><button>Save URL</button></form>
+  <p>Routes GitHub and Copilot traffic through an http, https or socks5 proxy. Changes apply to new requests at once and are saved to config.json. Running streams finish on their current route.</p>
+  <p class="error" id="proxyError" role="alert"></p>
+</section>
+<section class="wide">
+  <div class="row"><h2>Models <small id="count"></small></h2><div class="row"><small id="refreshed"></small><button id="refresh">Refresh models</button></div></div>
+  <p class="error" id="modelError" role="alert"></p>
+  <div class="scroll"><table aria-label="Models"><thead><tr><th>Model ID</th><th>Supported endpoints</th><th>Context window</th></tr></thead><tbody id="models"></tbody></table></div>
+</section>
+<section class="wide">
+  <div class="row"><h2>Recent requests</h2><small>Up to 30 requests · Updates every 3 seconds</small></div>
+  <p class="error" id="recentError" role="alert"></p>
+  <div class="scroll"><table aria-label="Recent requests"><thead><tr><th>Started</th><th>Path</th><th>Model</th><th>Status</th><th>Duration</th><th>Input</th><th>Output</th><th>Cached</th><th>Error</th></tr></thead><tbody id="recent"></tbody></table></div>
+</section>
+</main>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const text = (id, value) => { el(id).textContent = value; };
+const date = value => value ? new Date(value).toLocaleString() : '—';
+async function api(path, method = 'GET', body, headers) {
+  const options = {method, headers, cache:'no-store', redirect:'error'};
+  if (body) {
+    options.headers = {'Content-Type':'application/json'};
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error?.message || data.error || response.statusText);
+  return data;
+}
+el('update').onclick = async () => {
+  const button = el('update'), message = el('updateStatus');
+  button.disabled = true;
+  message.hidden = false;
+  message.classList.remove('error');
+  message.textContent = 'Checking GitHub for a newer release and verifying the download…';
+  try {
+    const result = await api('/api/update', 'POST', null, {'X-GHC-Update':'latest'});
+    if (!result.restarting) {
+      message.textContent = 'Up to date · ' + result.version;
+      return;
+    }
+    message.textContent = 'Installed ' + result.version + '. Waiting for active requests to finish and the proxy to restart…';
+    for (let attempt = 0; attempt < 120; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      try {
+        if ((await api('/health')).version === result.version) {
+          location.reload();
+          return;
+        }
+      } catch { /* The listener is closed while the proxy restarts. */ }
+    }
+    throw new Error('Restart has not been confirmed. Check the proxy and reload this page.');
+  } catch (error) {
+    message.classList.add('error');
+    message.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
+function table(id, rows, empty) {
+  const body = el(id);
+  body.replaceChildren();
+  if (!rows.length) {
+    const cell = body.insertRow().insertCell();
+    cell.colSpan = body.closest('table').tHead.rows[0].cells.length;
+    cell.textContent = empty;
+  }
+  for (const values of rows) {
+    const row = body.insertRow();
+    for (const value of values) row.insertCell().textContent = value ?? '—';
+  }
+}
+
+let expires = 0;
+function countdown() {
+  const seconds = Math.max(0, Math.ceil((expires - Date.now()) / 1000));
+  text('countdown', expires ? (seconds ? 'Expires in ' + seconds + 's' : 'Expired') : '');
+}
+function showFlow(flow) {
+  const pending = flow.status === 'pending';
+  const active = pending || ['starting','completing'].includes(flow.status);
+  el('device').hidden = el('cancel').hidden = !active;
+  el('device-login').hidden = el('import-gh').hidden = el('manual').hidden = active;
+  text('phase', pending ? 'Enter this code on GitHub to finish signing in.' : flow.status === 'starting' ? 'Requesting a code…' : 'Completing login…');
+  text('code', pending ? flow.user_code : '');
+  const link = el('verify');
+  link.hidden = true;
+  link.removeAttribute('href');
+  if (pending && flow.verification_uri) {
+    try {
+      const url = new URL(flow.verification_uri);
+      if (url.origin === 'https://github.com' || url.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(url.hostname)) {
+        link.href = url.href;
+        link.hidden = false;
+      }
+    } catch { /* Invalid verification URLs must not become links. */ }
+  }
+  expires = pending && (Date.parse(flow.expires_at) || Date.parse(flow.started_at) + flow.expires_in * 1000);
+  countdown();
+}
+
+let generation = 0, catalogVersion, busy = false;
+async function status() {
+  const current = ++generation;
+  try {
+    const s = await api('/api/providers/status');
+    if (current !== generation) return;
+    el('connection').hidden = true;
+    text('server', s.listen + ' · ' + s.version);
+    text('state', s.signed_in ? 'Signed in' : (s.needs_sign_in && s.source ? 'Sign in again' : 'Signed out'));
+    el('state').classList.toggle('ok', s.signed_in && !s.needs_sign_in);
+    text('identity', [s.account_type, s.source, s.token_expires_at && 'Session expires ' + date(s.token_expires_at), s.signed_in && 'Auto-refresh on'].filter(Boolean).join(' · '));
+    const signedOut = s.last_error === 'signed_out';
+    text('errors', [s.device_flow.error, signedOut ? '' : s.last_error,
+      signedOut && s.models_last_error === 'not signed in to GitHub Copilot' ? '' : s.models_last_error].filter(Boolean).join('\n'));
+    const r = s.last_rejection;
+    text('rejection', r ? [date(r.at), r.path, r.status, r.kind, r.recovered ? 'Recovered' : 'Unresolved'].join(' · ') : '');
+    showFlow(s.device_flow);
+    el('logout').hidden = !s.signed_in && !s.source;
+    text('count', s.models);
+    text('refreshed', s.models_last_refresh_at ? 'Last attempt ' + date(s.models_last_refresh_at) : '');
+    const version = [s.signed_in,s.models,s.models_last_refresh_at].join('/');
+    if (catalogVersion !== version) {
+      hideExport();
+      if (!s.signed_in && !s.models) {
+        table('models', [], 'Sign in to load models.');
+      } else {
+        const models = await api('/v1/models/full/');
+        if (current !== generation) return;
+        showModels(models);
+      }
+      catalogVersion = version;
+    }
+  } catch (error) {
+    if (current !== generation) return;
+    text('connection', 'Dashboard update failed. ' + error.message);
+    el('connection').hidden = false;
+  }
+}
+
+async function login(action, body) {
+  busy = true;
+  generation++;
+  text('loginError', '');
+  const buttons = el('account').querySelectorAll('button');
+  buttons.forEach(b => b.disabled = true);
+  try {
+    const data = await api('/api/auth/copilot/github/' + action, 'POST', body);
+    if (action === 'device-login' || action === 'cancel') showFlow(data);
+    hideExport();
+    el('token').reset();
+    el('manual').open = false;
+    catalogVersion = undefined;
+  } catch (error) {
+    text('loginError', error.message);
+  } finally {
+    buttons.forEach(b => b.disabled = false);
+    busy = false;
+    status();
+  }
+}
+for (const action of ['device-login','cancel','logout','import-gh']) el(action).onclick = () => login(action);
+el('token').onsubmit = event => {
+  event.preventDefault();
+  const input = el('token').querySelector('input');
+  login('token', {token:input.value});
+  input.value = '';
+};
+
+function showModels(result) {
+  table('models', (result.data || []).map(m => [
+    m.id, m.supported_endpoints?.join(', ') || '—', m.capabilities?.limits?.max_context_window_tokens
+  ]), 'No models in the catalog.');
+}
+el('refresh').onclick = async () => {
+  el('refresh').disabled = true;
+  text('modelError', '');
+  const current = generation;
+  try {
+    const models = await api('/v1/models/full/refresh', 'POST');
+    if (current === generation) showModels(models);
+    hideExport();
+  } catch (error) {
+    text('modelError', error.message);
+  } finally {
+    el('refresh').disabled = false;
+    if (!busy) status();
+  }
+};
+
+async function recent() {
+  try {
+    const rows = await api('/api/requests/recent?limit=30');
+    table('recent', rows.map(r => [
+      date(r.started_at), r.path + (r.stream ? ' · SSE' : ''),
+      r.upstream_model && r.upstream_model !== r.model ? r.model + ' → ' + r.upstream_model : r.model,
+      r.status, r.duration_ms + ' ms', r.input_tokens, r.output_tokens, r.cached_tokens, r.error
+    ]), 'Completed model requests will appear here.');
+    text('recentError', '');
+  } catch (error) { text('recentError', error.message); }
+}
+
+let proxy, savingProxy = false;
+function showProxy(p) {
+  // Keep a URL the user is typing. Otherwise follow the server, which another tab may have changed.
+  const input = el('proxyUrl');
+  if (document.activeElement !== input && (!proxy || input.value.trim() === proxy.url)) input.value = p.url;
+  proxy = p;
+  el('proxyOn').checked = p.enabled;
+  text('proxyState', p.enabled ? 'On' : 'Off');
+  text('route', p.enabled ? 'New requests go through ' + p.url
+    : p.environment_proxy ? 'Off. New requests use HTTPS_PROXY ' + p.environment_proxy : 'Off. New requests connect directly.');
+}
+async function saveProxy(enabled) {
+  const controls = [el('proxyOn'), ...el('proxyForm').elements];
+  controls.forEach(c => c.disabled = true);
+  savingProxy = true;
+  text('proxyError', '');
+  try {
+    const saved = await api('/api/upstream-proxy', 'PUT', {enabled, url:el('proxyUrl').value.trim()});
+    el('proxyUrl').value = saved.url;
+    showProxy(saved);
+  } catch (error) {
+    text('proxyError', error.message);
+    if (proxy) el('proxyOn').checked = proxy.enabled;
+  } finally {
+    controls.forEach(c => c.disabled = false);
+    savingProxy = false;
+  }
+}
+async function loadProxy() {
+  try {
+    const p = await api('/api/upstream-proxy');
+    if (!savingProxy) showProxy(p);
+  } catch (error) { if (!savingProxy) text('proxyError', error.message); }
+}
+el('proxyOn').onchange = () => saveProxy(el('proxyOn').checked);
+el('proxyForm').onsubmit = event => {
+  event.preventDefault();
+  saveProxy(el('proxyOn').checked);
+};
+
+let files, exportGeneration = 0;
+function hideExport() {
+  exportGeneration++;
+  files = null;
+  el('preview').hidden = false;
+  el('contents').hidden = true;
+  text('content', '');
+  text('exportStatus', '');
+}
+function selectFile() {
+  const target = el('target').value;
+  el('download').href = '/api/client-configs/download/' + target;
+  text('exportStatus', '');
+  if (!files) return;
+  const file = files[target.replaceAll('-', '_')];
+  el('contents').hidden = typeof file?.content !== 'string';
+  el('preview').hidden = !el('contents').hidden;
+  text('content', file?.content ?? '');
+  if (el('contents').hidden) text('exportStatus', 'Configuration unavailable.');
+}
+el('target').onchange = selectFile;
+el('hide').onclick = hideExport;
+el('preview').onclick = async () => {
+  hideExport();
+  const current = exportGeneration;
+  el('preview').disabled = true;
+  try {
+    const data = await api('/api/client-configs/export');
+    if (current !== exportGeneration) return;
+    files = data;
+    selectFile();
+  } catch (error) { text('exportStatus', error.message); }
+  finally { el('preview').disabled = false; }
+};
+el('copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(el('content').textContent);
+    text('exportStatus', 'Copied.');
+  } catch { text('exportStatus', 'Clipboard unavailable. Select and copy the preview manually.'); }
+};
+selectFile();
+setInterval(countdown, 1000);
+async function poll() {
+  if (!busy) await status();
+  await loadProxy();
+  setTimeout(poll, 3000);
+}
+poll();
+async function pollRecent() {
+  await recent();
+  setTimeout(pollRecent, 3000);
+}
+pollRecent();
+</script>
+</body>
+</html>

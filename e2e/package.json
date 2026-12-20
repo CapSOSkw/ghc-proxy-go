@@ -1,0 +1,7 @@
+{
+  "name": "ghc-proxy-go-e2e",
+  "private": true,
+  "devDependencies": {
+    "playwright": "1.66.0"
+  }
+}

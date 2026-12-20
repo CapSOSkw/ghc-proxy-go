@@ -1,0 +1,15 @@
+# Machine-specific runtime files: binary, GitHub login, API key, launchd job, backups.
+/local/
+
+.DS_Store
+/dist/
+/ghc-proxy-go
+/ghc-proxy-go.exe
+/local-config/
+.env
+github_token.txt
+api-key.txt
+
+/ghc-proxy-go.previous
+/ghc-proxy-go.exe.previous
+/e2e/node_modules/

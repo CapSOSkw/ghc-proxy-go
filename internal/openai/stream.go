@@ -1,0 +1,207 @@
+package openai
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/CapSOSkw/ghc-proxy-go/internal/core"
+	"github.com/CapSOSkw/ghc-proxy-go/internal/httpx"
+	"github.com/CapSOSkw/ghc-proxy-go/internal/sse"
+)
+
+// Only the keepalive loop runs concurrently with Do/Next. Join it before
+// deciding whether an upstream rejection can still be sent as HTTP.
+func keepalive(ctx context.Context, cancel context.CancelFunc, w *sse.Writer, first, interval time.Duration) (reset, stop func()) {
+	if interval <= 0 {
+		return func() {}, func() {}
+	}
+	timer := time.NewTimer(first)
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-quit:
+				return
+			case <-timer.C:
+				if w.Comment("keepalive") != nil {
+					cancel()
+					return
+				}
+				timer.Reset(interval)
+			}
+		}
+	}()
+	return func() { timer.Reset(interval) }, func() { close(quit); <-done }
+}
+
+func serveStream(ctx context.Context, cancel context.CancelFunc, w http.ResponseWriter, d core.Deps, req core.UpstreamRequest) {
+	out := sse.NewWriter(w)
+	interval := d.Config.SSEKeepaliveInterval.D()
+	responses := req.Path == responsesPath
+	var reset, stop func()
+	if responses && interval > 0 {
+		grace := min(max(d.Config.ResponsesPreHeaderGrace.D(), 0), 5*time.Second, interval)
+		if grace == 0 {
+			if out.Comment("keepalive") != nil {
+				return
+			}
+			grace = interval
+		}
+		reset, stop = keepalive(ctx, cancel, out, grace, interval)
+	}
+	resp, err := d.Upstream.Do(ctx, req)
+	if stop != nil {
+		switch {
+		case err != nil || resp.StatusCode/100 != 2:
+			stop()
+		case !out.Started():
+			// Early 2xx ends grace. Once a comment was sent, keep its deadline.
+			reset()
+		}
+	}
+	meta := core.MetaFrom(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			if out.Started() {
+				meta.SetError("upstream_error")
+				streamError(out, 502, "")
+			} else {
+				sendError(w, meta, err)
+			}
+		}
+		return
+	}
+	meta.SetUpstreamStatus(resp.StatusCode)
+	if resp.StatusCode/100 != 2 {
+		defer resp.Body.Close()
+		meta.SetError("upstream_http_error")
+		if out.Started() {
+			streamError(out, resp.StatusCode, resp.Header.Get("Retry-After"))
+		} else {
+			httpx.CopyUpstreamError(w, resp)
+		}
+		return
+	}
+	if ctx.Err() != nil || out.Start(resp.StatusCode) != nil {
+		if stop != nil {
+			stop()
+		}
+		resp.Body.Close()
+		return
+	}
+	if stop == nil {
+		reset, stop = keepalive(ctx, cancel, out, interval, interval)
+	}
+	defer stop()
+	if responses {
+		relayResponses(ctx, out, reset, d.Upstream, req, resp.Body)
+	} else {
+		defer resp.Body.Close()
+		relayChat(ctx, out, reset, resp.Body)
+	}
+}
+
+func streamError(out *sse.Writer, status int, retryAfter string) {
+	payload, _ := json.Marshal(map[string]any{
+		"type": "error", "code": "upstream_error", "message": "Upstream request failed",
+		"param": nil, "sequence_number": 0, "status": status, "retry_after": retryAfter,
+	})
+	_ = out.Event("error", payload)
+}
+
+func encodeEvent(ev sse.Event) []byte {
+	frame := sse.Frame(ev.Event, ev.Data)
+	if ev.ID != "" {
+		frame = append([]byte("id: "+ev.ID+"\n"), frame...)
+	}
+	return frame
+}
+
+func relayChat(ctx context.Context, out *sse.Writer, reset func(), body io.Reader) {
+	reader := sse.NewReader(body)
+	meta := core.MetaFrom(ctx)
+	indices := toolIndices{}
+	for ctx.Err() == nil {
+		ev, err := reader.Next()
+		if err == io.EOF || ev.IsDone() {
+			if ctx.Err() == nil {
+				_ = out.Done()
+			}
+			return
+		}
+		if err != nil {
+			if ctx.Err() == nil {
+				meta.SetError("upstream_stream_error")
+			}
+			return
+		}
+		if chunk, err := httpx.Decode(ev.Data); err == nil {
+			if chunk["error"] != nil {
+				meta.SetError("upstream_stream_error")
+			}
+			recordUsage(meta, object(chunk["usage"]))
+			if indices.normalize(chunk) {
+				ev.Data, err = json.Marshal(chunk)
+				if err != nil {
+					return
+				}
+			}
+		}
+		if out.Raw(encodeEvent(ev)) != nil {
+			return
+		}
+		reset()
+	}
+}
+
+// Each choice has its own stream of tool call indices.
+type toolIndices map[int]map[int]int
+
+func (indices toolIndices) normalize(chunk map[string]any) bool {
+	changed := false
+	for _, c := range array(chunk["choices"]) {
+		choice := object(c)
+		delta := object(choice["delta"])
+		calls, ok := delta["tool_calls"].([]any)
+		if !ok {
+			continue
+		}
+		if _, ok := delta["content"]; !ok {
+			delta["content"] = nil
+			changed = true
+		}
+		choiceIndex, _ := number(choice["index"])
+		dense := indices[choiceIndex]
+		if dense == nil {
+			dense = make(map[int]int)
+			indices[choiceIndex] = dense
+		}
+		for _, v := range calls {
+			call := object(v)
+			if i, ok := number(call["index"]); ok {
+				if _, seen := dense[i]; !seen {
+					dense[i] = len(dense)
+				}
+				if dense[i] != i {
+					call["index"] = dense[i]
+					changed = true
+				}
+			}
+			fn := object(call["function"])
+			if _, named := fn["name"]; named {
+				if _, present := fn["arguments"]; !present {
+					fn["arguments"] = ""
+					changed = true
+				}
+			}
+		}
+	}
+	return changed
+}
