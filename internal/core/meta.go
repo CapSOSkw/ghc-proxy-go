@@ -19,10 +19,18 @@ type RequestRecord struct {
 	Stream         bool      `json:"stream"`
 	Status         int       `json:"status"`
 	UpstreamStatus int       `json:"upstream_status,omitempty"`
+	RequestBytes   int       `json:"request_bytes,omitempty"`
+	RetryBytes     int       `json:"retry_bytes,omitempty"`
+	OmittedMedia   int       `json:"omitted_media,omitempty"`
 	InputTokens    int       `json:"input_tokens,omitempty"`
 	OutputTokens   int       `json:"output_tokens,omitempty"`
 	CachedTokens   int       `json:"cached_tokens,omitempty"`
 	Error          string    `json:"error,omitempty"`
+}
+
+// SetBodySizes records outgoing byte counts and how many historical media items were omitted.
+func (r *RequestRecord) SetBodySizes(before, after, omitted int) {
+	r.RequestBytes, r.RetryBytes, r.OmittedMedia = before, after, omitted
 }
 
 // RequestMeta lets handlers add details to the current request record.
@@ -32,6 +40,7 @@ type RequestMeta interface {
 	SetModel(requested, upstream string)
 	SetStream(stream bool)
 	SetUpstreamStatus(status int)
+	SetBodySizes(before, after, omitted int)
 	SetUsage(input, output, cached int)
 	SetError(msg string)
 }
@@ -53,8 +62,9 @@ func MetaFrom(ctx context.Context) RequestMeta {
 
 type nopMeta struct{}
 
-func (nopMeta) SetModel(string, string) {}
-func (nopMeta) SetStream(bool)          {}
-func (nopMeta) SetUpstreamStatus(int)   {}
-func (nopMeta) SetUsage(int, int, int)  {}
-func (nopMeta) SetError(string)         {}
+func (nopMeta) SetModel(string, string)    {}
+func (nopMeta) SetStream(bool)             {}
+func (nopMeta) SetUpstreamStatus(int)      {}
+func (nopMeta) SetUsage(int, int, int)     {}
+func (nopMeta) SetError(string)            {}
+func (nopMeta) SetBodySizes(int, int, int) {}

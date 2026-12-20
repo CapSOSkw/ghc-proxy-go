@@ -28,6 +28,8 @@ func relayResponses(ctx context.Context, out *sse.Writer, reset func(), up core.
 	meta := core.MetaFrom(ctx)
 	canRetry := true
 	switch failure.action {
+	case oversizedRequest:
+		req, canRetry = reduceMedia(ctx, req)
 	case staleHistory:
 		req, canRetry = repairHistory(req)
 	case expiredSession:

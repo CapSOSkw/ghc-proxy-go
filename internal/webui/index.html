@@ -114,7 +114,7 @@ pre { padding:14px; overflow:auto; max-height:240px; background:#112e39; color:#
 <section class="wide">
   <div class="row"><h2>Recent requests</h2><small>Up to 30 requests · Updates every 3 seconds</small></div>
   <p class="error" id="recentError" role="alert"></p>
-  <div class="scroll"><table aria-label="Recent requests"><thead><tr><th>Started</th><th>Path</th><th>Model</th><th>Status</th><th>Duration</th><th>Input</th><th>Output</th><th>Cached</th><th>Error</th></tr></thead><tbody id="recent"></tbody></table></div>
+  <div class="scroll"><table aria-label="Recent requests"><thead><tr><th>Started</th><th>Path</th><th>Model</th><th>Status</th><th>Duration</th><th>Input</th><th>Output</th><th>Cached</th><th>Request size</th><th>Error</th></tr></thead><tbody id="recent"></tbody></table></div>
 </section>
 </main>
 <script>
@@ -294,13 +294,20 @@ el('refresh').onclick = async () => {
   }
 };
 
+function requestSize(r) {
+  if (!r.request_bytes) return '—';
+  const size = n => n < 1048576 ? Math.ceil(n / 1024) + ' KiB' : (n / 1048576).toFixed(2) + ' MiB';
+  if (!r.omitted_media) return size(r.request_bytes);
+  return size(r.request_bytes) + ' → ' + size(r.retry_bytes) + ' · ' + r.omitted_media + ' older media omitted';
+}
 async function recent() {
   try {
     const rows = await api('/api/requests/recent?limit=30');
     table('recent', rows.map(r => [
       date(r.started_at), r.path + (r.stream ? ' · SSE' : ''),
       r.upstream_model && r.upstream_model !== r.model ? r.model + ' → ' + r.upstream_model : r.model,
-      r.status, r.duration_ms + ' ms', r.input_tokens, r.output_tokens, r.cached_tokens, r.error
+      r.status, r.duration_ms + ' ms', r.input_tokens, r.output_tokens, r.cached_tokens, requestSize(r),
+      r.upstream_status === 413 ? 'Upstream 413 · Request too large' : r.error
     ]), 'Completed model requests will appear here.');
     text('recentError', '');
   } catch (error) { text('recentError', error.message); }

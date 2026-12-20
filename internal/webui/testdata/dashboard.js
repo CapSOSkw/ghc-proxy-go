@@ -19,7 +19,8 @@
         reads++;
         return respond(Array.from({length:30}, (_, i) => ({
           started_at:'2026-01-01', path:'/responses', model:'alias-'+(35-i), upstream_model:literal,
-          status:200, duration_ms:42, stream:true, input_tokens:15, output_tokens:16, cached_tokens:17
+          request_bytes:34603008, retry_bytes:i ? 0 : 28311552, omitted_media:i ? 0 : 4,
+          upstream_status:i ? 413 : 200, status:200, duration_ms:42, stream:true, input_tokens:15, output_tokens:16, cached_tokens:17
         })));
       }
       if (path === '/api/upstream-proxy') return respond({...proxy});
@@ -83,6 +84,7 @@
       check(has('state','Signed out') && has('errors',literal) && has('identity','2030'), 'status');
       check(has('rejection','rate_limited') && has('rejection','Recovered'), 'rejection');
       check(has('recent','42 ms') && has('recent',literal) && has('recent','16'), 'recent');
+      check(has('recent','33.00 MiB → 27.00 MiB') && has('recent','4 older media omitted') && has('recent','Upstream 413'), 'media recovery');
       const rows = get('recent').rows;
       check(rows.length === 30 && rows[0].textContent.includes('alias-35') &&
         rows[29].textContent.includes('alias-6'), 'recent request count and order');

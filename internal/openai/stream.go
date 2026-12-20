@@ -88,7 +88,11 @@ func serveStream(ctx context.Context, cancel context.CancelFunc, w http.Response
 	meta.SetUpstreamStatus(resp.StatusCode)
 	if resp.StatusCode/100 != 2 {
 		defer resp.Body.Close()
-		meta.SetError("upstream_http_error")
+		if responses && resp.StatusCode == http.StatusRequestEntityTooLarge {
+			meta.SetError("request_too_large")
+		} else {
+			meta.SetError("upstream_http_error")
+		}
 		if out.Started() {
 			streamError(out, resp.StatusCode, resp.Header.Get("Retry-After"))
 		} else {
@@ -144,8 +148,12 @@ func loginError(ctx context.Context, w http.ResponseWriter, out *sse.Writer, res
 }
 
 func streamError(out *sse.Writer, status int, retryAfter string) {
+	code, message := "upstream_error", "Upstream request failed"
+	if status == http.StatusRequestEntityTooLarge {
+		code, message = "request_too_large", "Upstream HTTP 413: request too large. Reduce recent attachments or shorten the input and retry."
+	}
 	payload, _ := json.Marshal(map[string]any{
-		"type": "error", "code": "upstream_error", "message": "Upstream request failed",
+		"type": "error", "code": code, "message": message,
 		"param": nil, "sequence_number": 0, "status": status, "retry_after": retryAfter,
 	})
 	_ = out.Event("error", payload)

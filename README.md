@@ -31,6 +31,12 @@ Sign back in from the dashboard, then retry the failed turn in the **same Codex 
 
 The proxy treats an upstream login failure separately from an invalid local API key. An explicit pre-output expiry event can refresh the Copilot session. When the provider specifically rejects encrypted history, the proxy retries once without the stale reasoning items and optional encrypted fields on tool calls and results. This changes only the outgoing request. It keeps visible messages, tool calls, results and their IDs, and never edits Codex session files. Once output has started, the proxy does not replay the turn.
 
+### Continue after a large image or audio history triggers HTTP 413
+
+Retry the failed turn in the same Codex conversation. The proxy first sends the full Responses request. If the provider rejects its size with HTTP 413 or a structured size error before any output, the proxy can retry once on the same connection to the client. It replaces the oldest eligible inline images and audio clips with text markers in the outgoing copy. It keeps the latest user message, text, tool calls, call IDs and pending tool results. The original conversation stays on the client.
+
+The retry aims for the smaller of 28 MiB and 87.5% of the rejected body. Actual provider limits vary. **Recent requests** shows the size change and how many attachments were omitted. The model cannot inspect the omitted media on that turn. Reattach a smaller copy if needed. If the current message or text alone is too large, reduce it before retrying. The local `max_body_bytes` limit still applies before forwarding.
+
 ### Update from the dashboard
 
 Click **Update** in the header. This checks the latest stable `vX.Y.Z` release of **CapSOSkw/ghc-proxy-go**. The proxy downloads the matching archive only for a newer release (or a `dev` build), verifies its size and GitHub SHA-256 digest, then runs its version command. It keeps the previous executable as `.previous` beside the new one. The executable directory must be writable.

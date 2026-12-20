@@ -55,6 +55,12 @@ func (m *meta) SetUpstreamStatus(status int) {
 	defer m.mu.Unlock()
 	m.record.UpstreamStatus = status
 }
+func (m *meta) SetBodySizes(before, after, omitted int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record.SetBodySizes(before, after, omitted)
+}
+
 func (m *meta) SetUsage(input, output, cached int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

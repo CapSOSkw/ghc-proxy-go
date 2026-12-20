@@ -44,6 +44,7 @@ const (
 	unchanged recovery = iota
 	staleHistory
 	expiredSession
+	oversizedRequest
 )
 
 // Inspect only structured provider errors, never echoed inputs, model text,
@@ -55,6 +56,8 @@ func recoveryFor(data map[string]any) recovery {
 		msg, _ := e["message"].(string)
 		msg = strings.ToLower(msg)
 		switch code {
+		case "request_too_large", "payload_too_large", "request_entity_too_large":
+			return oversizedRequest
 		case "invalid_encrypted_content":
 			return staleHistory
 		case "token_expired", "expired_token", "access_token_expired":
@@ -112,11 +115,27 @@ func repairHistory(req core.UpstreamRequest) (core.UpstreamRequest, bool) {
 	return req, true
 }
 
-// HTTP and SSE recovery share a single pre-output retry budget. An HTTP
-// rejection must remain readable if repair isn't applicable or also fails.
+// HTTP and SSE recovery share one pre-output retry. Return the original
+// rejection if there is no safe change to make to the outgoing request.
 func doRequest(ctx context.Context, up core.Upstream, req core.UpstreamRequest) (*http.Response, bool, error) {
 	resp, err := up.Do(ctx, req)
-	if err != nil || req.Path != responsesPath || resp.StatusCode != http.StatusBadRequest ||
+	if err != nil || req.Path != responsesPath || ctx.Err() != nil {
+		return resp, false, err
+	}
+	if resp.StatusCode == http.StatusRequestEntityTooLarge {
+		// No model output was accepted. A keepalive may already have gone
+		// downstream, but the same client stream can carry a successful retry.
+		meta := core.MetaFrom(ctx)
+		meta.SetUpstreamStatus(resp.StatusCode)
+		smaller, ok := reduceMedia(ctx, req)
+		if !ok {
+			return resp, false, nil
+		}
+		resp.Body.Close()
+		retry, err := up.Do(ctx, smaller)
+		return retry, true, err
+	}
+	if resp.StatusCode != http.StatusBadRequest ||
 		!bytes.Contains(req.Body, []byte("encrypted_content")) {
 		return resp, false, err
 	}

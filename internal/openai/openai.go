@@ -95,6 +95,7 @@ func serve(w http.ResponseWriter, r *http.Request, d core.Deps, path string) {
 	defer cancel()
 	release := func() {}
 	if responses {
+		meta.SetBodySizes(len(req.Body), 0, 0)
 		ctx, release = watchLogin(ctx, d.Tokens)
 		defer release()
 	}
@@ -195,6 +196,11 @@ func requestHeaders(obj map[string]any, responses bool) http.Header {
 				h.Set("X-Initiator", "agent")
 			case "input_image":
 				h.Set("Copilot-Vision-Request", "true")
+			}
+			for _, part := range array(item["output"]) {
+				if object(part)["type"] == imageType {
+					h.Set("Copilot-Vision-Request", "true")
+				}
 			}
 		}
 		for _, part := range array(item["content"]) {
