@@ -153,6 +153,142 @@ func TestConcurrentEnsureAndLogout(t *testing.T) {
 	})
 }
 
+type loginUpstream struct {
+	fakeUpstream
+	login context.Context
+}
+
+func (u *loginUpstream) LoginContext() context.Context { return u.login }
+
+func TestCatalogLoginInFlight(t *testing.T) {
+	for _, kind := range []string{"explicit", "lazy", "no replacement"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, endA := context.WithCancel(t.Context())
+				defer endA()
+				b, endB := context.WithCancel(t.Context())
+				defer endB()
+				release := make(chan struct{})
+				var calls atomic.Int32
+				up := &loginUpstream{login: a, fakeUpstream: func(context.Context, core.UpstreamRequest) (*http.Response, error) {
+					if calls.Add(1) == 1 {
+						<-release // Model an upstream that ignores cancellation.
+						return response(fixture), nil
+					}
+					return response(`{"data":[{"id":"new"}]}`), nil
+				}}
+				c := NewCatalog(config.Default(), up, nil)
+				old := make(chan error, 1)
+				go func() { old <- c.Refresh(t.Context()) }()
+				synctest.Wait()
+				endA()
+				up.login = b
+				if kind != "no replacement" {
+					go func() {
+						if kind == "explicit" {
+							if err := c.Refresh(t.Context()); err != nil {
+								t.Errorf("new refresh: %v", err)
+							}
+						} else if !c.EnsureLoaded(t.Context()) {
+							t.Error("new lazy load failed")
+						}
+					}()
+					synctest.Wait()
+					if _, ok := c.GetForLogin("new", b); !ok || calls.Load() != 2 {
+						t.Errorf("new login blocked on old fetch, calls=%d", calls.Load())
+					}
+				}
+				close(release)
+				if err := <-old; !errors.Is(err, context.Canceled) {
+					t.Errorf("obsolete refresh returned %v", err)
+				}
+				synctest.Wait()
+				if kind == "no replacement" {
+					if at, err := c.LastRefresh(); !at.IsZero() || err != nil || len(c.List()) != 0 {
+						t.Error("obsolete refresh published state")
+					}
+				}
+				if !c.EnsureLoaded(t.Context()) || calls.Load() != 2 {
+					t.Errorf("new login failed to recover, calls=%d", calls.Load())
+				}
+				if _, ok := c.GetForLogin("new", b); !ok || len(c.List()) != 1 {
+					t.Error("new catalog missing after old refresh returned")
+				}
+			})
+		})
+	}
+}
+
+func TestCatalogLoginFailure(t *testing.T) {
+	a, endA := context.WithCancel(t.Context())
+	defer endA()
+	b, endB := context.WithCancel(t.Context())
+	defer endB()
+	calls := 0
+	up := &loginUpstream{login: a, fakeUpstream: func(context.Context, core.UpstreamRequest) (*http.Response, error) {
+		calls++
+		switch calls {
+		case 1:
+			return response(fixture), nil
+		case 2, 3:
+			return nil, errors.New("offline")
+		default:
+			return response(`{"data":[{"id":"new"}]}`), nil
+		}
+	}}
+	c := NewCatalog(config.Default(), up, nil)
+	if err := c.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if c.Refresh(t.Context()) == nil || !c.EnsureLoaded(t.Context()) || calls != 2 || len(c.List()) != 2 {
+		t.Fatal("failed same-login refresh lost cache")
+	}
+	endA()
+	up.login = b
+	if at, err := c.LastRefresh(); !at.IsZero() || err != nil || len(c.List()) != 0 {
+		t.Error("old catalog or status visible after login change")
+	}
+	if c.Refresh(t.Context()) == nil {
+		t.Fatal("expected first new refresh to fail")
+	}
+	if _, ok := c.Get("opus"); ok || len(c.List()) != 0 || c.Resolve("opus") == "opus" {
+		t.Error("failed new refresh kept old models")
+	}
+	if !c.EnsureLoaded(t.Context()) || calls != 4 {
+		t.Errorf("lazy load did not recover new login, calls=%d", calls)
+	}
+	if _, ok := c.GetForLogin("new", b); !ok {
+		t.Error("wrong catalog owner after retry")
+	}
+}
+
+func TestCatalogLoginLazyThrottle(t *testing.T) {
+	a, endA := context.WithCancel(t.Context())
+	defer endA()
+	b, endB := context.WithCancel(t.Context())
+	defer endB()
+	calls := 0
+	up := &loginUpstream{login: a, fakeUpstream: func(context.Context, core.UpstreamRequest) (*http.Response, error) {
+		calls++
+		return nil, errors.New("offline")
+	}}
+	c := NewCatalog(config.Default(), up, nil)
+	for range 2 {
+		c.EnsureLoaded(t.Context())
+	}
+	if calls != 1 {
+		t.Fatal("missing same-login throttle")
+	}
+	endA()
+	up.login = b
+	for range 2 {
+		c.EnsureLoaded(t.Context())
+	}
+	if calls != 2 {
+		t.Fatalf("expected one attempt per login, calls=%d", calls)
+	}
+}
+
 func TestModelRoutes(t *testing.T) {
 	calls := 0
 	c := NewCatalog(config.Default(), fakeUpstream(func(context.Context, core.UpstreamRequest) (*http.Response, error) {
@@ -227,6 +363,59 @@ func TestModelRoutes(t *testing.T) {
 	}
 }
 
+func TestImageModelDiscovery(t *testing.T) {
+	const catalog = `{"data":[
+		{"id":"canvas-a","supported_endpoints":["/v1/images/generations"],
+		 "capabilities":{"type":"image","supports":{"formats":["png","jpeg"]}}},
+		{"id":"canvas-b","supported_endpoints":["/v1/images/edits","/v1/images/generations"],
+		 "capabilities":{"limits":{"max_images":2}}},
+		{"id":"canvas-c","supported_endpoints":["/v1/images/edits"]},
+		{"id":"microsoft-decision-1","supported_endpoints":["/v1/systemone"]},
+		{"id":"microsoft-decision-1-1","supported_endpoints":["/v1/systemone"]},
+		{"id":"gpt-6-luna-decisions","supported_endpoints":["/v1/decisions"]},
+		{"id":"text","supported_endpoints":["/chat/completions"]}
+	]}`
+	c := NewCatalog(config.Default(), fakeUpstream(func(context.Context, core.UpstreamRequest) (*http.Response, error) {
+		return response(catalog), nil
+	}), nil)
+	mux := http.NewServeMux()
+	Register(mux, core.Deps{Catalog: c})
+	get := func(path string) []map[string]any {
+		t.Helper()
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		var list struct{ Data []map[string]any }
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Data) != 7 {
+			t.Fatalf("incomplete catalog at %s", path)
+		}
+		return list.Data
+	}
+	summary := get("/v1/models")
+	full := get("/v1/models/full/")
+	var want struct{ Data []map[string]any }
+	if err := json.Unmarshal([]byte(catalog), &want); err != nil {
+		t.Fatal(err)
+	}
+	for i, model := range want.Data {
+		if summary[i]["id"] != model["id"] {
+			t.Errorf("wrong summary at index %d", i)
+		}
+		if model["id"] != "text" && !reflect.DeepEqual(summary[i]["supported_endpoints"], model["supported_endpoints"]) {
+			t.Errorf("missing native endpoints for %s", model["id"])
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", "/v1/models/"+model["id"].(string), nil))
+		var single map[string]any
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &single) != nil || !reflect.DeepEqual(single, summary[i]) {
+			t.Errorf("inconsistent summary for %s", model["id"])
+		}
+		model["provider"] = "copilot"
+		if !reflect.DeepEqual(full[i], model) {
+			t.Errorf("full metadata changed for %s", model["id"])
+		}
+	}
+}
+
 func TestCancelledLazyLoad(t *testing.T) {
 	calls := 0
 	c := NewCatalog(config.Default(), fakeUpstream(func(ctx context.Context, r core.UpstreamRequest) (*http.Response, error) {
@@ -297,7 +486,8 @@ func TestEnsureWaiterAfterSupersededLoad(t *testing.T) {
 			<-explicit
 			return response(`{"data":[{"id":"new"}]}`), nil
 		}), nil)
-		go c.EnsureLoaded(t.Context())
+		first := make(chan bool, 1)
+		go func() { first <- c.EnsureLoaded(t.Context()) }()
 		synctest.Wait()
 		found := make(chan bool, 1)
 		go func() { c.EnsureLoaded(t.Context()); _, ok := c.Get("new"); found <- ok }()
@@ -307,12 +497,173 @@ func TestEnsureWaiterAfterSupersededLoad(t *testing.T) {
 		synctest.Wait()
 		close(lazy)
 		synctest.Wait()
+		if len(first) != 0 || len(found) != 0 {
+			t.Error("lazy caller returned before replacement completed")
+		}
 		close(explicit)
 		if err := <-result; err != nil {
 			t.Fatal(err)
 		}
-		if !<-found || calls.Load() != 2 {
+		if !<-first || !<-found || calls.Load() != 2 {
 			t.Fatalf("waiter missed newer refresh, calls=%d", calls.Load())
+		}
+	})
+}
+
+func TestEnsureSupersededLeaderCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		lazy, explicit := make(chan struct{}), make(chan struct{})
+		var calls atomic.Int32
+		c := NewCatalog(config.Default(), fakeUpstream(func(ctx context.Context, _ core.UpstreamRequest) (*http.Response, error) {
+			if calls.Add(1) == 1 {
+				<-lazy
+			} else {
+				<-explicit
+			}
+			return response(fixture), nil
+		}), nil)
+		first := make(chan bool, 1)
+		go func() { first <- c.EnsureLoaded(ctx) }()
+		synctest.Wait()
+		updated := make(chan error, 1)
+		go func() { updated <- c.Refresh(t.Context()) }()
+		synctest.Wait()
+		close(lazy)
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if len(first) == 0 || <-first {
+			t.Error("cancelled leader did not stop waiting for replacement")
+		}
+		close(explicit)
+		if err := <-updated; err != nil || len(c.List()) != 2 {
+			t.Error("leader cancellation affected independent refresh")
+		}
+	})
+}
+
+func TestEnsureAbandonedReplacement(t *testing.T) {
+	for _, order := range []string{"lazy first", "cancel first", "shared retry", "login changed", "failed retry"} {
+		t.Run(order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				login, endLogin := context.WithCancel(t.Context())
+				defer endLogin()
+				explicit, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				lazy, retry := make(chan struct{}), make(chan struct{})
+				var calls atomic.Int32
+				up := &loginUpstream{login: login, fakeUpstream: func(ctx context.Context, _ core.UpstreamRequest) (*http.Response, error) {
+					switch calls.Add(1) {
+					case 1:
+						<-lazy
+						return response(fixture), nil
+					case 2:
+						<-ctx.Done()
+						return nil, ctx.Err()
+					case 3:
+						<-retry
+						if order == "failed retry" {
+							return nil, errors.New("offline")
+						}
+						return response(`{"data":[{"id":"new"}]}`), nil
+					default:
+						t.Error("unbounded or duplicate retry")
+						return nil, errors.New("extra call")
+					}
+				}}
+				c := NewCatalog(config.Default(), up, nil)
+				first, other := make(chan bool, 1), make(chan bool, 1)
+				go func() { first <- c.EnsureLoaded(t.Context()) }()
+				synctest.Wait()
+				done := make(chan error, 1)
+				go func() { done <- c.Refresh(explicit) }()
+				synctest.Wait()
+				if order == "lazy first" || order == "shared retry" {
+					close(lazy)
+					synctest.Wait()
+				}
+				if order == "shared retry" {
+					go func() { other <- c.EnsureLoaded(t.Context()) }()
+					synctest.Wait()
+				}
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Errorf("explicit refresh returned %v", err)
+				}
+				if order == "login changed" {
+					endLogin()
+					up.login = t.Context()
+				}
+				if order != "lazy first" && order != "shared retry" {
+					close(lazy)
+				}
+				synctest.Wait()
+				if order == "login changed" {
+					if <-first || calls.Load() != 2 || len(c.List()) != 0 {
+						t.Error("old caller restarted under another login")
+					}
+					return
+				}
+				if len(first) != 0 || calls.Load() != 3 {
+					t.Errorf("first lazy caller did not wait for recovery, calls=%d", calls.Load())
+				}
+				close(retry)
+				loaded := <-first
+				if order == "failed retry" {
+					if loaded || c.EnsureLoaded(t.Context()) || calls.Load() != 3 {
+						t.Error("failed recovery not throttled")
+					}
+					return
+				}
+				if order == "shared retry" && !<-other {
+					t.Error("other waiter missed recovery")
+				}
+				if _, ok := c.GetForLogin("new", login); !loaded || !ok || calls.Load() != 3 {
+					t.Errorf("missing replacement, loaded=%t calls=%d", loaded, calls.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestEnsureAbandonedReplacementBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		steps := []chan struct{}{make(chan struct{}), make(chan struct{})}
+		var calls atomic.Int32
+		c := NewCatalog(config.Default(), fakeUpstream(func(ctx context.Context, _ core.UpstreamRequest) (*http.Response, error) {
+			n := calls.Add(1)
+			if n > 4 {
+				t.Error("original caller retried more than once")
+				return nil, errors.New("extra call")
+			}
+			if n%2 == 0 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			<-steps[n/2]
+			return response(fixture), nil
+		}), nil)
+		first := make(chan bool, 1)
+		go func() { first <- c.EnsureLoaded(t.Context()) }()
+		for i, step := range steps {
+			synctest.Wait()
+			if calls.Load() != int32(2*i+1) {
+				t.Fatal("missing lazy fetch")
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- c.Refresh(ctx) }()
+			synctest.Wait()
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Errorf("explicit refresh returned %v", err)
+			}
+			close(step)
+		}
+		if <-first || calls.Load() != 4 || len(c.List()) != 0 {
+			t.Error("second abandonment must stop without publishing obsolete models")
 		}
 	})
 }

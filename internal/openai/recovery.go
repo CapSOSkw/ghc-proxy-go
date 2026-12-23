@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -14,20 +13,16 @@ import (
 	"github.com/CapSOSkw/ghc-proxy-go/internal/httpx"
 )
 
-var errLoginChanged = errors.New("GitHub login changed. Retry this turn in the same conversation")
-
 // A keepalive can otherwise hold an old Codex turn open long after a fresh
 // login. Stop waiting on the old account, but never resend on a login switch.
-func watchLogin(ctx context.Context, tokens core.TokenSource) (context.Context, func(), context.Context) {
-	source, ok := tokens.(interface{ LoginContext() context.Context })
-	if !ok {
-		return ctx, func() {}, context.Background()
+func watchLogin(ctx, login context.Context) (context.Context, func()) {
+	if login.Done() == nil {
+		return ctx, func() {}
 	}
-	login := source.LoginContext()
 	child, cancel := context.WithCancelCause(ctx)
 	done := make(chan struct{})
 	stop := context.AfterFunc(login, func() {
-		cancel(errLoginChanged)
+		cancel(core.ErrLoginChanged)
 		close(done)
 	})
 	// Resolve a racing login change before forwarding the first output.
@@ -35,7 +30,7 @@ func watchLogin(ctx context.Context, tokens core.TokenSource) (context.Context, 
 		if !stop() {
 			<-done
 		}
-	}), login
+	})
 }
 
 type recovery int

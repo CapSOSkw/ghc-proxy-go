@@ -26,6 +26,7 @@ type Catalog struct {
 
 	mu        sync.RWMutex
 	models    []core.Model
+	login     context.Context // one login owns the cache, in-flight call and retry state
 	active    *refreshCall
 	lazyTried bool
 	last      time.Time
@@ -33,17 +34,18 @@ type Catalog struct {
 }
 
 type refreshCall struct {
-	done      chan struct{}
-	lazy      bool
-	abandoned bool  // leader disconnected before the fetch completed
-	err       error // published by closing done
+	done       chan struct{}
+	lazy       bool
+	replacedBy *refreshCall // set under mu, even if the replacement finishes first
+	abandoned  bool         // leader disconnected before the fetch completed
+	err        error        // published by closing done
 }
 
 var _ core.Catalog = (*Catalog)(nil)
 
 // NewCatalog returns an empty catalog that fetches from up.
 func NewCatalog(cfg *config.Config, up core.Upstream, log *slog.Logger) *Catalog {
-	return &Catalog{cfg: cfg, up: up}
+	return &Catalog{cfg: cfg, up: up, login: context.Background()}
 }
 
 func clone(m core.Model) core.Model {
@@ -56,6 +58,9 @@ func clone(m core.Model) core.Model {
 func (c *Catalog) List() []core.Model {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if c.login.Err() != nil {
+		return nil
+	}
 	out := make([]core.Model, len(c.models))
 	for i, m := range c.models {
 		out[i] = clone(m)
@@ -64,14 +69,26 @@ func (c *Catalog) List() []core.Model {
 }
 
 func (c *Catalog) Get(id string) (core.Model, bool) {
-	m, ok := c.lookup(id)
+	m, ok := c.lookup(id, nil)
+	return clone(m), ok
+}
+
+// GetForLogin checks the owner and entry under the same read lock.
+func (c *Catalog) GetForLogin(id string, login context.Context) (core.Model, bool) {
+	if login == nil || login.Done() == nil {
+		return core.Model{}, false
+	}
+	m, ok := c.lookup(id, login)
 	return clone(m), ok
 }
 
 // Published entries are immutable. Resolve can check membership without copying Raw.
-func (c *Catalog) lookup(id string) (core.Model, bool) {
+func (c *Catalog) lookup(id string, login context.Context) (core.Model, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if c.login.Err() != nil || (login != nil && login.Done() != c.login.Done()) {
+		return core.Model{}, false
+	}
 	for _, m := range c.models {
 		if m.ID == id {
 			return m, true
@@ -81,7 +98,7 @@ func (c *Catalog) lookup(id string) (core.Model, bool) {
 }
 
 func (c *Catalog) Resolve(requested string) string {
-	if _, ok := c.lookup(requested); ok {
+	if _, ok := c.lookup(requested, nil); ok {
 		return requested
 	}
 	mappings := c.cfg.ModelMappings
@@ -105,7 +122,7 @@ func (c *Catalog) EnsureLoaded(ctx context.Context) bool {
 	_ = c.refresh(ctx, true)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return len(c.models) > 0
+	return c.login.Err() == nil && len(c.models) > 0
 }
 
 // lazyRetryInterval spaces out lazy loads while the catalog stays empty, so
@@ -113,52 +130,90 @@ func (c *Catalog) EnsureLoaded(ctx context.Context) bool {
 const lazyRetryInterval = 30 * time.Second
 
 func (c *Catalog) refresh(ctx context.Context, lazy bool) error {
+	// LoginContext takes the auth manager lock. Snapshot it before locking
+	// the catalog, then use only its lifetime signal under the catalog lock.
+	login := core.LoginFrom(ctx)
+	if source, ok := c.up.(interface{ LoginContext() context.Context }); login.Done() == nil && ok {
+		if current := source.LoginContext(); current != nil {
+			login = current
+		}
+	}
+	recovering := false
 	c.mu.Lock()
 	for {
+		// A caller delayed before acquiring mu must not reset a newer login.
+		if err := login.Err(); err != nil {
+			c.mu.Unlock()
+			return err
+		}
+		if c.login.Done() != login.Done() {
+			c.resetLocked(login)
+		}
 		if lazy && len(c.models) > 0 {
 			c.mu.Unlock()
 			return nil
 		}
 		active := c.active
 		// An explicit refresh can supersede a lazy load, but shares another explicit refresh.
-		if active == nil || (!lazy && active.lazy) {
-			break
+		leader := active == nil || (!lazy && active.lazy)
+		if leader {
+			if lazy && c.lazyTried && time.Since(c.last) < lazyRetryInterval {
+				c.mu.Unlock()
+				return nil
+			}
+			call := &refreshCall{done: make(chan struct{}), lazy: lazy}
+			if active != nil {
+				active.replacedBy = call
+			}
+			c.active, c.lazyTried = call, lazy
+			c.mu.Unlock()
+			c.runRefresh(ctx, login, call)
+			if call.replacedBy == nil {
+				return call.err
+			}
+			// Wait for the exact replacement, even if it has already
+			// left c.active. The obsolete lazy result is never published.
+			active = call.replacedBy
+		} else {
+			c.mu.Unlock()
 		}
-		c.mu.Unlock()
 		select {
+		case <-login.Done():
+			return login.Err()
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-active.done:
-			if !lazy && !active.abandoned {
+			if recovering || ((leader || !lazy) && !active.abandoned) {
 				return active.err
 			}
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// The leader may have disconnected or been superseded while we waited.
+		// A healthy lazy leader can join or start one recovery after its
+		// replacement was abandoned. Reuse the same login and retry gate.
+		recovering = leader
 		c.mu.Lock()
 	}
-	if lazy && c.lazyTried && time.Since(c.last) < lazyRetryInterval {
-		c.mu.Unlock()
-		return nil
-	}
-	call := &refreshCall{done: make(chan struct{}), lazy: lazy}
-	c.active = call
-	c.lazyTried = lazy
-	c.mu.Unlock()
+}
 
+func (c *Catalog) runRefresh(ctx, login context.Context, call *refreshCall) {
 	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	stop := context.AfterFunc(login, cancel)
+	defer stop()
 	models, err := c.fetch(fetchCtx)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	defer close(call.done)
 	// A logout or a newer explicit refresh invalidates this result.
-	if c.active != call {
+	if c.active != call || login.Err() != nil {
+		if c.active == call {
+			c.resetLocked(context.Background())
+		}
 		call.err = context.Canceled
-		return call.err
+		return
 	}
 	c.active = nil
 	if fetchCtx.Err() != nil {
@@ -172,13 +227,16 @@ func (c *Catalog) refresh(ctx context.Context, lazy bool) error {
 	if err == nil {
 		c.models = models
 	}
-	return err
 }
 
 func (c *Catalog) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.models, c.active, c.lazyTried = nil, nil, false
+	c.resetLocked(context.Background())
+}
+
+func (c *Catalog) resetLocked(login context.Context) {
+	c.models, c.login, c.active, c.lazyTried = nil, login, nil, false
 	c.last, c.err = time.Time{}, nil
 }
 
@@ -186,6 +244,9 @@ func (c *Catalog) Clear() {
 func (c *Catalog) LastRefresh() (time.Time, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if c.login.Err() != nil {
+		return time.Time{}, nil
+	}
 	return c.last, c.err
 }
 

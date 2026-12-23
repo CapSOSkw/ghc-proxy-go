@@ -40,6 +40,8 @@ const chatPath = "/chat/completions"
 // Register adds POST /v1/messages and POST /v1/messages/count_tokens.
 func Register(mux *http.ServeMux, d core.Deps) {
 	mux.HandleFunc("POST "+messagesPath, func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(d.BindLogin(r.Context()))
+		login := core.LoginFrom(r.Context())
 		raw, p := readBody(w, r, d.Config.MaxBodyBytes)
 		if p == nil {
 			return
@@ -51,16 +53,32 @@ func Register(mux *http.ServeMux, d core.Deps) {
 			return
 		}
 		// Wait for the startup load: an empty catalog would route Claude models to /chat/completions.
-		d.Catalog.EnsureLoaded(r.Context())
+		if login.Err() == nil {
+			d.Catalog.EnsureLoaded(r.Context())
+		}
+		if login.Err() != nil {
+			upstreamError(w, nil, nil, core.ErrLoginChanged)
+			return
+		}
 		model := d.Catalog.Resolve(requested)
 		meta := core.MetaFrom(r.Context())
 		meta.SetModel(requested, model)
 		meta.SetStream(stream)
 		entry, _ := d.Catalog.Get(model)
 		direct := entry.Supports(messagesPath)
-		if !direct && entry.Supports("/responses") && !entry.Supports(chatPath) {
-			httpx.AnthropicError(w, 400, "invalid_request_error", "This model only supports /v1/responses. Use /v1/responses instead.")
-			return
+		if !direct && !entry.Supports(chatPath) {
+			// Keep the Chat fallback for models with unknown capabilities.
+			switch {
+			case entry.Supports("/responses"):
+				httpx.AnthropicError(w, 400, "invalid_request_error", "This model does not support /v1/messages or /chat/completions. Use /v1/responses instead.")
+				return
+			case entry.Supports("/v1/images/generations"), entry.Supports("/v1/images/edits"):
+				httpx.AnthropicError(w, 400, "invalid_request_error", "This image model does not support /v1/messages or /chat/completions.")
+				return
+			case entry.Supports("/v1/systemone"), entry.Supports("/v1/decisions"):
+				httpx.AnthropicError(w, 400, "invalid_request_error", "This decision model does not support /v1/messages or /chat/completions.")
+				return
+			}
 		}
 		p["model"] = model
 		path := messagesPath
@@ -194,6 +212,9 @@ func dispatch(ctx context.Context, up core.Upstream, req core.UpstreamRequest, p
 
 func upstreamError(w http.ResponseWriter, s *sse.Writer, resp *http.Response, err error) {
 	status, kind, msg := 502, "api_error", "Upstream request failed"
+	if errors.Is(err, core.ErrLoginChanged) {
+		status, msg = 503, core.ErrLoginChanged.Error()
+	}
 	if errors.Is(err, core.ErrNotSignedIn) {
 		status, kind, msg = 401, "authentication_error", "Sign in to GitHub Copilot"
 	}

@@ -142,8 +142,8 @@ func serveStream(ctx context.Context, cancel context.CancelFunc, w http.Response
 func loginError(ctx context.Context, w http.ResponseWriter, out *sse.Writer, resp *http.Response, err error) bool {
 	code, msg := "upstream_auth_required", "Sign in to GitHub Copilot in the dashboard, then retry this turn in the same conversation"
 	unauthorized := resp != nil && resp.StatusCode == http.StatusUnauthorized
-	if errors.Is(context.Cause(ctx), errLoginChanged) {
-		code, msg = "login_changed", errLoginChanged.Error()
+	if errors.Is(context.Cause(ctx), core.ErrLoginChanged) || errors.Is(err, core.ErrLoginChanged) {
+		code, msg = "login_changed", core.ErrLoginChanged.Error()
 	} else if ctx.Err() != nil || (!unauthorized && !errors.Is(err, core.ErrNotSignedIn)) {
 		return false
 	}

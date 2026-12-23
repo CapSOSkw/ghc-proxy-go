@@ -17,11 +17,21 @@ func summary(m core.Model) map[string]any {
 	if vendor == "" {
 		vendor = "copilot"
 	}
-	return map[string]any{
+	item := map[string]any{
 		"id": m.ID, "object": "model", "type": "model",
 		"created": 0, "created_at": "1970-01-01T00:00:00Z",
 		"owned_by": vendor, "display_name": name, "provider": "copilot",
 	}
+	// These models need an explicit endpoint, even for clients that only
+	// read the summary. Keep the original spellings from the full catalog.
+	for _, path := range m.SupportedEndpoints {
+		switch path {
+		case "/v1/images/generations", "/v1/images/edits", "/v1/systemone", "/v1/decisions":
+			item["supported_endpoints"] = m.SupportedEndpoints
+			return item
+		}
+	}
+	return item
 }
 
 // Register adds GET /v1/models, /models, /v1/models/{id}, /models/{id},

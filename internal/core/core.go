@@ -21,6 +21,36 @@ import (
 // ErrNotSignedIn means no GitHub OAuth token is available.
 var ErrNotSignedIn = errors.New("not signed in to GitHub Copilot")
 
+// ErrLoginChanged prevents replay of a pending turn under a later login.
+var ErrLoginChanged = errors.New("GitHub login changed. Retry this turn in the same conversation")
+
+type loginKey struct{}
+
+// BindLogin snapshots the login before reading a turn. Carry its lifetime
+// separately from request cancellation: visible streams may finish on the
+// original connection, but every new send must still check the snapshot.
+func (d Deps) BindLogin(ctx context.Context) context.Context {
+	type source interface{ LoginContext() context.Context }
+	s, ok := d.Tokens.(source)
+	if !ok {
+		s, ok = d.Upstream.(source)
+	}
+	if ok {
+		if login := s.LoginContext(); login != nil && login.Done() != nil {
+			return context.WithValue(ctx, loginKey{}, login)
+		}
+	}
+	return ctx
+}
+
+// LoginFrom returns a non-cancelable lifetime for unscoped requests.
+func LoginFrom(ctx context.Context) context.Context {
+	if login, ok := ctx.Value(loginKey{}).(context.Context); ok {
+		return login
+	}
+	return context.Background()
+}
+
 // CopilotToken is a short-lived Copilot session token.
 type CopilotToken struct {
 	// Value is the bearer token. Never log it or return it to a client.

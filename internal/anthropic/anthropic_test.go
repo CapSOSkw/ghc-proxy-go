@@ -21,7 +21,7 @@ type catalog struct {
 	entry core.Model
 }
 
-func (catalog) EnsureLoaded(context.Context) bool { return true }
+func (c catalog) EnsureLoaded(context.Context) bool { return c.entry.ID != "" }
 func (c catalog) Get(id string) (core.Model, bool) {
 	if id == c.entry.ID {
 		return c.entry, true
@@ -97,7 +97,11 @@ func TestRouting(t *testing.T) {
 		{"/responses", "model", ""},
 		{"/responses /v1/chat/completions", "model", "/chat/completions"},
 		{"/chat/completions", "model", "/chat/completions"},
+		{"/v1/images/generations /chat/completions", "alias", "/chat/completions"},
+		{"/v1/images/generations /v1/messages", "model", "/v1/messages"},
+		{"/v1/images/generations /responses", "model", ""},
 		{"/v1/messages", "unknown", "/chat/completions"},
+		{"", "offline", "/chat/completions"},
 		{"", "alias", "/chat/completions"},
 	} {
 		t.Run(tc.endpoints+"-"+tc.model, func(t *testing.T) {
@@ -106,6 +110,9 @@ func TestRouting(t *testing.T) {
 				got = r
 				return response(200, `{"choices":[{"message":{"content":"ok"}}]}`), nil
 			}, strings.Fields(tc.endpoints)...)
+			if tc.model == "offline" {
+				d.Catalog = catalog{}
+			}
 			w, m := request(d, messagesPath, fmt.Sprintf(`{"model":%q,"messages":[]}`, tc.model), nil)
 			if got.Path != tc.path || m.Model != tc.model || m.UpstreamModel != d.Catalog.Resolve(tc.model) {
 				t.Fatalf("request %+v, meta %+v", got, m)
@@ -115,10 +122,39 @@ func TestRouting(t *testing.T) {
 				if w.Code != 400 || e["type"] != "invalid_request_error" || !strings.Contains(str(e["message"]), "/v1/responses") || m.UpstreamStatus != 0 {
 					t.Fatal(w, m)
 				}
+				if strings.Contains(tc.endpoints, "/images/") && strings.Contains(str(e["message"]), "only supports") {
+					t.Error("mixed image and Responses model described as Responses-only")
+				}
 			} else if got.Method != "POST" || w.Code != 200 || decode(t, got.Body)["model"] != m.UpstreamModel || m.UpstreamStatus != 200 || m.Stream {
 				t.Fatal(w, m)
 			}
 		})
+	}
+}
+
+func TestImageOnlyMessages(t *testing.T) {
+	for _, tc := range []struct{ model, endpoints string }{
+		{"canvas-a", "/v1/images/generations"},
+		{"alias", "/v1/images/edits"},
+		{"canvas-a", "/v1/images/generations /v1/images/edits"},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/%s/stream=%t", tc.model, tc.endpoints, stream), func(t *testing.T) {
+				var calls int
+				d := deps(func(_ context.Context, r core.UpstreamRequest) (*http.Response, error) {
+					calls++
+					t.Errorf("unexpected dispatch to %s", r.Path)
+					return response(500, `{}`), nil
+				})
+				d.Catalog = catalog{entry: core.Model{ID: "canvas-a", SupportedEndpoints: strings.Fields(tc.endpoints)}}
+				body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"stream":%t}`, tc.model, stream)
+				w, meta := request(d, messagesPath, body, nil)
+				if w.Code != 400 || calls != 0 || meta.UpstreamStatus != 0 || meta.Stream != stream ||
+					obj(decode(t, w.Body.Bytes())["error"])["type"] != "invalid_request_error" {
+					t.Fatalf("status=%d calls=%d stream=%t", w.Code, calls, meta.Stream)
+				}
+			})
+		}
 	}
 }
 

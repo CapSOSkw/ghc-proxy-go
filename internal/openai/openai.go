@@ -1,4 +1,4 @@
-// Package openai serves native Chat Completions and Responses requests.
+// Package openai serves Chat Completions, Responses, images and native decisions.
 package openai
 
 import (
@@ -17,15 +17,20 @@ import (
 const (
 	chatPath      = "/chat/completions"
 	responsesPath = "/v1/responses"
+	imagesPath    = "/v1/images/generations"
+	editsPath     = "/v1/images/edits"
+	systemOnePath = "/v1/systemone"
+	decisionsPath = "/v1/decisions"
 )
 
-// Register adds POST /v1/chat/completions, /chat/completions,
-// /v1/responses and /responses.
+// Register only the known paths. Catalog entries cannot add routes.
 func Register(mux *http.ServeMux, d core.Deps) {
 	memory := &mediaMemory{}
 	for route, path := range map[string]string{
 		"/v1/chat/completions": chatPath, chatPath: chatPath,
 		"/responses": responsesPath, responsesPath: responsesPath,
+		imagesPath: imagesPath, editsPath: editsPath,
+		systemOnePath: systemOnePath, decisionsPath: decisionsPath,
 	} {
 		mux.HandleFunc("POST "+route, func(w http.ResponseWriter, r *http.Request) {
 			serve(w, r, d, path, memory)
@@ -40,10 +45,16 @@ func serve(w http.ResponseWriter, r *http.Request, d core.Deps, path string, mem
 		httpx.OpenAIError(w, status, "invalid_request_error", code, message)
 	}
 	responses := path == responsesPath
+	r = r.WithContext(d.BindLogin(r.Context()))
+	login := core.LoginFrom(r.Context())
 	if responses {
 		r = r.WithContext(withCodexClient(r.Context(), r))
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, d.Config.MaxBodyBytes))
+	limit := d.Config.MaxBodyBytes
+	if path == systemOnePath || path == decisionsPath {
+		limit = min(limit, maxDecisionBytes)
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -55,6 +66,11 @@ func serve(w http.ResponseWriter, r *http.Request, d core.Deps, path string, mem
 		} else {
 			reject(400, "invalid_request_body", "Cannot read request body")
 		}
+		return
+	}
+	switch path {
+	case imagesPath, editsPath, systemOnePath, decisionsPath:
+		serveNative(w, r, d, login, path, body)
 		return
 	}
 	valid := json.Valid(body)
@@ -74,7 +90,11 @@ func serve(w http.ResponseWriter, r *http.Request, d core.Deps, path string, mem
 		return
 	}
 	// Wait for the startup load: an empty catalog would reject every Responses model.
-	loaded := d.Catalog.EnsureLoaded(r.Context())
+	loaded := login.Err() == nil && d.Catalog.EnsureLoaded(r.Context())
+	if login.Err() != nil {
+		sendError(w, meta, core.ErrLoginChanged)
+		return
+	}
 	model := d.Catalog.Resolve(requested)
 	stream, _ := obj["stream"].(bool)
 	meta.SetModel(requested, model)
@@ -103,8 +123,7 @@ func serve(w http.ResponseWriter, r *http.Request, d core.Deps, path string, mem
 	defer cancel()
 	release := func() {}
 	if responses {
-		var login context.Context
-		ctx, release, login = watchLogin(ctx, d.Tokens)
+		ctx, release = watchLogin(ctx, login)
 		defer release()
 		turn, prepared := memory.begin(ctx, login, r, d, obj, req)
 		defer func() { meta.SetMedia(turn.info) }()
@@ -175,6 +194,11 @@ func serve(w http.ResponseWriter, r *http.Request, d core.Deps, path string, mem
 }
 
 func sendError(w http.ResponseWriter, meta core.RequestMeta, err error) {
+	if errors.Is(err, core.ErrLoginChanged) {
+		meta.SetError("login_changed")
+		httpx.OpenAIError(w, 503, "server_error", "login_changed", core.ErrLoginChanged.Error())
+		return
+	}
 	if errors.Is(err, core.ErrNotSignedIn) {
 		meta.SetError("not_signed_in")
 		httpx.OpenAIError(w, 401, "authentication_error", "not_signed_in", "Not signed in to GitHub Copilot")

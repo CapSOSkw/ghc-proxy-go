@@ -234,6 +234,74 @@ type observedBody struct {
 
 func (b *observedBody) Close() error { b.closed = true; return nil }
 
+type exchangeFailure struct {
+	login  context.Context
+	change func()
+	err    error
+	retry  bool
+}
+
+func (f exchangeFailure) LoginContext() context.Context { return f.login }
+
+func (f exchangeFailure) Token(context.Context) (core.CopilotToken, error) {
+	if f.retry {
+		return core.CopilotToken{Value: "first"}, nil
+	}
+	f.change()
+	return core.CopilotToken{}, f.err
+}
+
+func (f exchangeFailure) RefreshAfterRejection(context.Context, core.CopilotToken) (core.CopilotToken, error) {
+	f.change()
+	return core.CopilotToken{}, f.err
+}
+
+func TestLoginChangeDuringFailedExchange(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		retry, ended bool
+	}{
+		{"initial unchanged", false, false}, {"initial changed", false, true},
+		{"renew unchanged", true, false}, {"renew changed", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			login, end := context.WithCancel(t.Context())
+			defer end()
+			f := exchangeFailure{login, func() {}, errors.New("login or configuration changed"), tc.retry}
+			if tc.ended {
+				f.change = end
+			}
+			body := &observedBody{Reader: strings.NewReader("first rejection")}
+			calls := 0
+			rt := roundTripFunc(func(*http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: 401, Body: body}, nil
+			})
+			client := New(config.Default(), f, &http.Client{Transport: rt}, nil)
+			ctx := core.Deps{Tokens: f}.BindLogin(t.Context())
+			resp, err := client.Do(ctx, core.UpstreamRequest{Path: "/chat/completions"})
+			if resp != nil {
+				defer resp.Body.Close()
+			}
+			if tc.retry && calls != 1 || !tc.retry && calls != 0 {
+				t.Errorf("unexpected sends=%d", calls)
+			}
+			switch {
+			case tc.ended:
+				if resp != nil || !errors.Is(err, core.ErrLoginChanged) || body.closed != tc.retry {
+					t.Errorf("login change not prioritized, response=%t closed=%t", resp != nil, body.closed)
+				}
+			case tc.retry:
+				if err != nil || resp == nil || resp.StatusCode != 401 || resp.Body != body || body.closed || body.Len() != len("first rejection") {
+					t.Error("same-login rejection was lost or consumed")
+				}
+			case resp != nil || err != f.err:
+				t.Error("same-login token error changed")
+			}
+		})
+	}
+}
+
 func TestFailedRecoveryPreservesFirstResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name, next string

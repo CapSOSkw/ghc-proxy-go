@@ -78,7 +78,8 @@ func (l *Log) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rw := &responseWriter{ResponseWriter: w}
 		switch r.URL.Path {
-		case "/v1/chat/completions", "/chat/completions", "/v1/responses", "/responses", "/v1/messages", "/v1/messages/count_tokens":
+		case "/v1/chat/completions", "/chat/completions", "/v1/responses", "/responses", "/v1/messages", "/v1/messages/count_tokens",
+			"/v1/images/generations", "/v1/images/edits", "/v1/systemone", "/v1/decisions":
 		default:
 			next.ServeHTTP(rw, r)
 			return

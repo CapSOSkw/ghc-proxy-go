@@ -29,6 +29,9 @@ func catalogEntries(t *testing.T, models []core.Model, selected string) []map[st
 func TestCatalogCandidates(t *testing.T) {
 	models := []core.Model{
 		{ID: "gpt-chat", SupportedEndpoints: []string{"/chat/completions", "/messages"}},
+		{ID: "gpt-6-luna-decisions", SupportedEndpoints: []string{"/v1/decisions"}},
+		{ID: "microsoft-decision-1", SupportedEndpoints: []string{"/v1/systemone"}},
+		{ID: "gpt-image-2.5-flare", SupportedEndpoints: []string{"/v1/images/generations", "/v1/images/edits"}},
 		{ID: "gpt-chat", Name: "Accepted", SupportedEndpoints: []string{"/responses"}},
 		{ID: "GPT-CHAT", Name: "Duplicate"},
 		{ID: "O1-preview", SupportedEndpoints: []string{"/chat/completions", "/v1/responses"}},

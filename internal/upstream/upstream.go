@@ -52,6 +52,14 @@ func New(cfg *config.Config, tokens core.TokenSource, client *http.Client, log *
 	return &Client{cfg: cfg, tokens: tokens, http: client}
 }
 
+// LoginContext identifies the account lifetime, including routine renewals.
+func (c *Client) LoginContext() context.Context {
+	if source, ok := c.tokens.(interface{ LoginContext() context.Context }); ok {
+		return source.LoginContext()
+	}
+	return context.Background()
+}
+
 // A Responses stream can report expiry inside an HTTP 200. Bind recovery to
 // the exact token used on this attempt, including during concurrent renewals.
 type responseBody struct {
@@ -61,13 +69,25 @@ type responseBody struct {
 }
 
 func (b *responseBody) RefreshExpiredSession(ctx context.Context) error {
+	if core.LoginFrom(ctx).Err() != nil {
+		return core.ErrLoginChanged
+	}
 	_, err := b.tokens.RefreshAfterRejection(ctx, b.used)
 	return err
 }
 
 // Do implements core.Upstream.
 func (c *Client) Do(ctx context.Context, req core.UpstreamRequest) (*http.Response, error) {
+	login := core.LoginFrom(ctx)
+	if login.Err() != nil {
+		return nil, core.ErrLoginChanged
+	}
 	token, err := c.tokens.Token(ctx)
+	// An exchange may report a generic configuration error on a switch.
+	// Check the original login before interpreting either exchange result.
+	if login.Err() != nil {
+		return nil, core.ErrLoginChanged
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -85,11 +105,23 @@ func (c *Client) Do(ctx context.Context, req core.UpstreamRequest) (*http.Respon
 		return first, nil
 	}
 	// Keep the original body unread and available until the resend succeeds.
+	if login.Err() != nil {
+		first.Body.Close()
+		return nil, core.ErrLoginChanged
+	}
 	next, err := c.tokens.RefreshAfterRejection(ctx, token)
+	if login.Err() != nil {
+		first.Body.Close()
+		return nil, core.ErrLoginChanged
+	}
 	if err != nil || next.Value == "" || next.Value == token.Value {
 		return first, nil
 	}
 	second, err := c.send(ctx, req, next)
+	if errors.Is(err, core.ErrLoginChanged) {
+		first.Body.Close()
+		return nil, err
+	}
 	if err != nil {
 		return first, nil
 	}
@@ -126,7 +158,24 @@ func (c *Client) LastRejection() *Rejection {
 }
 
 func (c *Client) send(ctx context.Context, req core.UpstreamRequest, token core.CopilotToken) (*http.Response, error) {
+	client := c.http
+	switch req.Path {
+	case "/v1/images/generations", "/v1/images/edits", "/v1/systemone", "/v1/decisions":
+		// Check after each token acquisition, including a 401/403 retry.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// Even same-origin 307/308 redirects can replay a body to another endpoint.
+		isolated := *client
+		isolated.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &isolated
+	}
 	for attempt := 0; ; attempt++ {
+		// Token acquisition, renewal and connection backoff can all span a
+		// login switch. An asynchronous cancellation watcher can lag it.
+		if core.LoginFrom(ctx).Err() != nil {
+			return nil, core.ErrLoginChanged
+		}
 		r, err := http.NewRequestWithContext(ctx, req.Method, c.cfg.CopilotBaseURL()+req.Path, bytes.NewReader(req.Body))
 		if err != nil {
 			return nil, err
@@ -152,13 +201,13 @@ func (c *Client) send(ctx context.Context, req core.UpstreamRequest, token core.
 		h.Set("X-VSCode-User-Agent-Library-Version", "electron-fetch")
 
 		if attempt >= c.maxConnRetries {
-			return c.http.Do(r)
+			return client.Do(r)
 		}
 		body := &trackedBody{ReadCloser: r.Body}
 		if r.Body != http.NoBody {
 			r.Body = body
 		}
-		resp, err := c.http.Do(r)
+		resp, err := client.Do(r)
 		var op *net.OpError
 		if err == nil || body.started.Load() || !errors.As(err, &op) || op.Op != "dial" {
 			return resp, err

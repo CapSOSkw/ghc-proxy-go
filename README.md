@@ -78,6 +78,63 @@ Under **Client configuration**, choose the file, then **Preview**, **Copy** or *
 - **Claude Code** — Merge the downloaded `env` fields into `~/.claude/settings.json`. They set `ANTHROPIC_BASE_URL` to the server root and `ANTHROPIC_AUTH_TOKEN` to the local key.
 - **OpenAI SDK** — Set the base URL to `http://127.0.0.1:8313/v1` and the API key to the contents of `api-key.txt` in the proxy config directory. Choose a model listed for `/responses` or `/chat/completions` as appropriate. A Responses-only model must use Responses.
 
+### Image generation and editing
+
+Check **Models** for an exact model ID that lists `/v1/images/generations`. With the OpenAI Python client configured as above, use the following example if your catalog lists Flare.
+
+```python
+result = client.images.generate(
+    model="gpt-image-2.5-flare", prompt="A watercolor of a lighthouse at dawn",
+    size="1024x1024", n=1,
+)
+```
+
+`POST /v1/images/generations` requires a JSON body with `model` and `prompt`. The proxy forwards options such as `quality`, `output_format` and `response_format` to Copilot. Supported options depend on the model. Read `result.data[0].b64_json` or `result.data[0].url` according to the upstream response.
+
+For edits, first check that the same model advertises **`/v1/images/edits`**. For example, with a local PNG file and the same client:
+
+```python
+with open("source.png", "rb") as source:
+    result = client.images.edit(
+        model="gpt-image-2.5-flare", image=source,
+        prompt="Make the lighthouse green.", n=1, output_format="png",
+    )
+```
+
+`POST /v1/images/edits` accepts a multipart form with `model`, `prompt` and 1–16 files under `image` or `image[]`. The proxy sends JSON to Copilot. Each source becomes an `images` entry such as `{"image_url":"data:image/png;base64,<base64 bytes>"}`. It preserves the image bytes and order and drops filenames and part headers. Clients can also submit this JSON format directly. The proxy accepts inline Base64 or data URLs, never fetches remote images, and rejects remote references. An optional PNG `mask` maps to a separate inline `image_url` object. **Mask behavior is unverified**. Omit it unless you have confirmed support.
+
+Local input limits are 64 MiB per file, 32 megapixels (32 × 1024² pixels) per decoded PNG or JPEG, and the configured request limit for both the upload and the converted JSON. WebP receives structural checks only. Allow for Base64 expansion. Image results have a 256 MiB response limit and a 64 MiB limit per inline image. The proxy returns the original successful response bytes.
+
+### Native decisions
+
+Use your local API key as a bearer token and send JSON to the **exact path** advertised by `GET /v1/models/full/`. The model summaries also include `supported_endpoints` for image and decision models. Availability depends on the active account. These non-streaming routes require exact IDs and endpoint matches, with no aliases, Chat fallback, redirects or client-supplied account and authentication overrides.
+
+**Microsoft** — `POST /v1/systemone` with `microsoft-decision-1` or `microsoft-decision-1-1` when listed. The native spelling for a yes/no question is `noul`. Use text, a JSON object or an array of objects as `state`.
+
+```json
+{
+  "model": "microsoft-decision-1",
+  "state": "Blue circle.",
+  "questions": {
+    "q0": {"type": "noul", "instructions": "Is the circle blue?"},
+    "q1": {"type": "choice", "instructions": "What color?", "criteria": {"blue": null, "red": null}},
+    "q2": {"type": "score", "instructions": "How round?", "criteria": ["low", "high"]}
+  }
+}
+```
+
+**Luna** — `POST /v1/decisions` with `gpt-6-luna-decisions` when listed. This separate protocol uses `input` and a named question array. Choice questions use `choices` with `value`, and score questions use `levels` with `label`.
+
+```json
+{
+  "model": "gpt-6-luna-decisions",
+  "input": "Blue circle.",
+  "questions": [{"name": "q0", "type": "predicate", "instructions": "Is the circle blue?"}]
+}
+```
+
+The request shapes come from Copilot SDK 2.0.16 calls to a local mock service. The SDK operation `decisions.ask` is not a proxy route. The proxy applies local guards based on the SDK's 1–32 questions, 2–10 options or levels, 262,144 bytes and JSON depth 32. The SDK also reports 32,768 tokens for Microsoft state plus one question. The proxy does not estimate this from bytes. Live service limits, answers and mask support need separate verification. Successful native JSON and its `usage` pass through unchanged. Missing usage does not establish zero consumption.
+
 ## CLI and configuration
 
 ```sh
